@@ -805,6 +805,19 @@ void CEngine::s_plat_render_world(){
             view.detail_stats=&renderer->profile.detail;
         }
         const bool material_sorted=SourcePort::GatherNativeWorld(view,now,batches,view.performance);
+        // Slam City Jam is an indoor arena: keep its background black even if
+        // a sky scene is present. Other levels retain their original sky.
+        if (old_arena) {
+            batches.erase(std::remove_if(batches.begin(),batches.end(),
+                [](const auto& batch){return batch.sky;}),batches.end());
+        }
+#ifdef __3DS__
+        if (old_gameplay && i==0 && (renderer->profile.frame+1)%128==0) {
+            const auto sky_batches=std::count_if(batches.begin(),batches.end(),
+                [](const auto& batch){return batch.sky;});
+            SourcePort::Log("OLD_SKY arena=%d original_batches=%u",old_arena,unsigned(sky_batches));
+        }
+#endif
         if(strip_city&&!local_arrays&&view.performance&&view.position[Y]<0){
             if(!renderer->subway_tiles)renderer->subway_tiles=std::make_unique<SourcePort::WorldOcclusion>();
             renderer->profile.occluded_meshes+=renderer->subway_tiles->CullBehindSubwayTiles(view,batches);
@@ -881,7 +894,14 @@ void CEngine::s_plat_post_render(){
     float stereo=renderer->stereo;
     // The retail renderer clears ordinary frames even when a script asks
     // to disable color clearing. Its blur has a separate history buffer.
-    const uint32 clear_color=(renderer->letterbox || source_application_os_is_old_3ds())?0x000000ff:0x506070ff;
+    uint32 clear_color=(renderer->letterbox || source_application_os_is_old_3ds())?0x000000ff:0x506070ff;
+#ifdef __3DS__
+    // Behind an authored sky this also fills its uncovered pixels; levels
+    // without one get a cheap blue backdrop instead of black void. Preserve
+    // the arena, frontend and letterbox clears.
+    if (source_application_os_is_old_3ds() && !renderer->letterbox && !old_slam_city() &&
+        !Mdl::Skate::Instance()->GetGameMode()->IsFrontEnd()) clear_color=0x85bce0ff;
+#endif
     std::size_t early=0;
 #ifdef __3DS__
     if(source_application_os_is_new_3ds()&&SourcePort::EarlyGeometryEnabled()&&(!renderer->watch_moscow||renderer->vancouver_early)&&

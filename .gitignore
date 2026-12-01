@@ -9,6 +9,7 @@ __pycache__/
 /Game/
 /data/
 /dist/
+/.installer/
 source-saves/
 *.3dsx
 *.smdh

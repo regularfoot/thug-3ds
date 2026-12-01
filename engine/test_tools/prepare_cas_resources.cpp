@@ -151,6 +151,9 @@ int main(int argc,char** argv){
         for(uint32 i=0;i<count;++i){uint32 bytes,packed;uint16 length;std::memcpy(&bytes,at,4);std::memcpy(&packed,at+4,4);std::memcpy(&length,at+8,2);names.emplace_back(reinterpret_cast<const char*>(at+16));at+=16+length+(((packed?packed:bytes)+3)&~3u);}
         File::PreFile pre(raw);
         for(auto name:names){std::replace(name.begin(),name.end(),'\\','/');auto relative=name;
+            // The output copy is case-folded on every platform. Compare and
+            // recover PRE members using the same names on case-sensitive Linux.
+            std::transform(relative.begin(),relative.end(),relative.begin(),[](unsigned char c){return char(std::tolower(c));});
             if(relative.size()>4&&relative.substr(relative.size()-4)==".xbx")relative.resize(relative.size()-4);
             fs::path rel(relative);Dbg_Assert(!rel.is_absolute());for(const auto& part:rel)Dbg_Assert(part!=".."&&part!=".");
             auto target=fs::path(argv[2])/rel;if(fs::exists(target))continue;

@@ -16,6 +16,7 @@
 #include <strings.h>
 namespace {
 uint64 texture_generation=1;
+constexpr unsigned kOldWorldTextureLimit = 32;
 unsigned pot(unsigned n){unsigned p=8;while(p<n&&p<1024)p*=2;return p;}
 bool compact_city_dictionary(const char* name) {
     if (!name || !source_application_os_is_old_3ds()) return false;
@@ -102,7 +103,7 @@ bool CNativeTexture::upload(){
     controller();if(gpu_)return true;if(!SourcePort::GraphicsReady())return false;
     const auto configured_limit=source_render_options()->texture_limit;
     const bool old_world=world_mips_ && source_application_os_is_old_3ds() && !target_ && !asset_.image && !asset_.font_palette;
-    const unsigned limit=old_world && configured_limit ? std::min(64u,configured_limit) : configured_limit;
+    const unsigned limit=old_world && configured_limit ? std::min(kOldWorldTextureLimit,configured_limit) : configured_limit;
     if ((compressed_group_ || disk_cache_ != SourcePort::TextureCacheFile::None) && !dirty_ && !target_) {
         SourcePort::ResourceBytes disk_payload;
         auto entry = compressed_entry_;
@@ -293,13 +294,15 @@ bool CNativeTexDict::AddAssets(std::vector<SourcePort::TextureAsset> assets, uin
         for (auto& entry : entries) {
             auto* texture = dynamic_cast<CNativeTexture*>(mp_texture_lookup->GetItem(entry.key));
             if (!texture) continue;
-            if (compact_city && entry.levels > 1 && std::max(entry.width, entry.height) > 64 &&
+            bool texture_reduced = false;
+            while (compact_city && entry.levels > 1 && std::max(entry.width, entry.height) > kOldWorldTextureLimit &&
                 std::min(entry.width, entry.height) >= 16 && entry.width == entry.sample_width &&
                 entry.height == entry.sample_height &&
                 (entry.format == SOURCE_TEXTURE_ETC1 || entry.format == SOURCE_TEXTURE_ETC1A4)) {
                 skipped_bytes += drop_base_mip(entry);
-                ++reduced;
+                texture_reduced = true;
             }
+            if (texture_reduced) ++reduced;
             texture->compressed_group_ = group;
             texture->disk_cache_ = cache;
             texture->compressed_entry_ = entry;
