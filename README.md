@@ -76,7 +76,7 @@ The output directory must not already exist. The conversion can take time and re
 
 The first run downloads a checksum-verified uv launcher, a private Python runtime and the Docker SDK image. Each run downloads the pinned FFmpeg sources into its temporary build volume, which is removed when the run finishes. A separate local compiler cache, limited to 1 GB, speeds up later builds; remove it with `docker volume rm thug-3ds-compiler-cache-v1` when no build is running. Allow at least **15 GB** free for downloads, compilation and temporary Docker storage, plus about **3 GB** on the SD card. Check Docker Desktop's disk-image limit as well as free space on the computer. Each run creates a separate output folder; existing builds and game files are not changed. The `.installer/`, `out/` and generated game files are local and ignored by Git. Opening movies play by default.
 
-On macOS, if the downloaded launcher does not open, extract the complete ZIP first and use Finder's **Open** command. If the file lacks execute permission, run `chmod +x Build-macOS.command` in the extracted folder once. The Windows launcher requires 64-bit Windows and Docker Desktop and has not yet been tested on Windows.
+On macOS, if the downloaded launcher does not open, extract the complete ZIP first and use Finder's **Open** command. If the file lacks execute permission, run `chmod +x Build-macOS.command` in the extracted folder once. The Windows launcher requires 64-bit Windows and Docker Desktop. Its bootstrap was checked on Windows in GitHub Actions; the complete game build has not yet been tested on Windows.
 
 For terminal use, pass the paths explicitly:
 
@@ -143,7 +143,7 @@ Install `thug1_source_engine_0330` alongside the previous build. Copy your `sour
 
 Нужны интернет и свободное место: не менее **15 ГБ** для инструментов, сборки и временного хранилища Docker, а также около **3 ГБ** на SD-карте. Проверьте лимит дискового образа Docker Desktop. При первом запуске программа скачивает uv с проверкой SHA-256, отдельный Python и образ SDK. Зафиксированная версия FFmpeg скачивается при каждом запуске во временный том Docker, который затем удаляется. Отдельный локальный кэш компилятора ограничен 1 ГБ и ускоряет следующие сборки; его можно удалить командой `docker volume rm thug-3ds-compiler-cache-v1`, когда сборщик не запущен. Каждый запуск создаёт новую папку результата; исходные файлы и прежние сборки не перезаписываются. Каталоги `.installer/`, `out/` и игровые данные остаются локальными и исключены из Git. Вступительные ролики включены.
 
-Если на Mac файл после скачивания не запускается, сначала распакуйте ZIP целиком и выберите **«Открыть»** в Finder. Если отсутствует право на запуск, один раз выполните в папке проекта `chmod +x Build-macOS.command`. Запускатель рассчитан на 64-битную Windows с Docker Desktop, но ещё не проверен на Windows.
+Если на Mac файл после скачивания не запускается, сначала распакуйте ZIP целиком и выберите **«Открыть»** в Finder. Если отсутствует право на запуск, один раз выполните в папке проекта `chmod +x Build-macOS.command`. Запускатель рассчитан на 64-битную Windows с Docker Desktop. Его начальный запуск проверен на Windows в GitHub Actions; полная сборка игры на Windows ещё не проверена.
 
 Для запуска из терминала пути можно передать явно:
 
