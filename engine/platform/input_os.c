@@ -84,6 +84,11 @@ int source_input_save_map(const char* path, const SourceButtonMap* map) {
     return -1;
 }
 
+/* Video selection lasts for this play session. It must not change the
+ * control file format or write the user's bindings when comparing views. */
+static int compact_view;
+int source_input_compact_view(void) { return compact_view; }
+
 static char controls_path[1024] = "sdmc:/3ds/thug1-controls.cfg";
 void source_input_set_settings_root(const char* app_root) {
     if (!app_root) return;
@@ -134,6 +139,7 @@ static SourceTouchGesture touch_gesture;
 static SourceButtonMap button_map, pending_map;
 static int settings_open, settings_waiting, settings_selected, settings_release;
 static char settings_message[40];
+static int pending_compact_view;
 static const unsigned physical_keys[SOURCE_PHYSICAL_BUTTONS] = {
     KEY_ZL, KEY_ZR, KEY_L, KEY_R, KEY_X, KEY_A, KEY_B, KEY_Y,
     KEY_SELECT, KEY_START, KEY_DUP, KEY_DRIGHT, KEY_DDOWN, KEY_DLEFT
@@ -160,6 +166,11 @@ static void draw_settings(void) {
         if (n < 0 || (size_t)n >= sizeof(text) - used) break;
         used += (size_t)n;
     }
+    if (source_application_os_is_old_3ds() && !settings_waiting) {
+        int n = snprintf(text + used, sizeof(text) - used, "\nY: View distance  %s\nSTART applies until exit\n",
+            pending_compact_view ? "SHORT" : "ORIGINAL");
+        if (n > 0 && (size_t)n < sizeof(text) - used) used += (size_t)n;
+    }
     snprintf(text + used, sizeof(text) - used, "\n%s",
         settings_waiting ? "Press a button. Tap lower-right to cancel." : settings_message);
     source_graphics_controls_text(text);
@@ -175,6 +186,7 @@ static void update_settings(u32 down, touchPosition touch) {
             settings_waiting = 0;
         } else if (!settings_open) {
             pending_map = button_map;
+            pending_compact_view = compact_view;
             settings_open = 1;
             settings_selected = 0;
             settings_message[0] = 0;
@@ -199,14 +211,20 @@ static void update_settings(u32 down, touchPosition touch) {
         settings_selected = (settings_selected + 1) % SOURCE_LOGICAL_BUTTONS;
     } else if (down & KEY_A) {
         settings_waiting = 1;
+    } else if ((down & KEY_Y) && source_application_os_is_old_3ds()) {
+        pending_compact_view = !pending_compact_view;
+        settings_message[0] = 0;
     } else if (down & KEY_SELECT) {
         source_input_default_map(&pending_map);
+        pending_compact_view = 0;
         snprintf(settings_message, sizeof(settings_message), "Defaults restored.");
     } else if (down & KEY_START) {
-        if (source_input_save_map(controls_path, &pending_map)) {
+        if (memcmp(pending_map.logical, button_map.logical, sizeof(button_map.logical)) &&
+            source_input_save_map(controls_path, &pending_map)) {
             snprintf(settings_message, sizeof(settings_message), "Save failed. Try again.");
         } else {
             button_map = pending_map;
+            compact_view = pending_compact_view;
             settings_open = 0;
             settings_release = 1;
             source_graphics_controls_text("");
@@ -254,7 +272,7 @@ int source_input_read(SourceInputSample* s) {
     if (keys & KEY_TOUCH) hidTouchRead(&touch);
     update_settings(down, touch);
     if (settings_open || settings_release) {
-        if (settings_release && !(keys & (KEY_TOUCH | KEY_A | KEY_B | KEY_START)))
+        if (settings_release && !(keys & (KEY_TOUCH | KEY_A | KEY_B | KEY_START | KEY_Y)))
             settings_release = 0;
         s->left_x = s->left_y = s->right_x = s->right_y = 0;
         return 0;

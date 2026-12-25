@@ -1,3 +1,4 @@
+#include <source_port/city_matrix.h>
 // Actual GSP/Citro3D device. This does not replace Nx scenes or game objects.
 #include <source_port/stereo.h>
 #include <source_port/graphics_os.h>
@@ -156,6 +157,11 @@ int source_graphics_segment_needs_fence(unsigned words,unsigned free_words,unsig
         (elements && (draws>=COMMAND_SEGMENT_DRAWS || words>=COMMAND_SEGMENT_WORDS || elements>COMMAND_SEGMENT_ELEMENTS ||
                      next_elements>COMMAND_SEGMENT_ELEMENTS-elements));
 }
+// Count words in the unused tail of the current Citro3D arena. Allow for
+// the list terminator, framebuffer flush and padding to a fresh cache line.
+int source_graphics_split_has_room(unsigned size,unsigned offset){
+    return offset && offset<=size && size-offset>=COMMAND_PACKET_RESERVE_WORDS+64;
+}
 int source_graphics_bounded_needs_fence(unsigned words,unsigned draws,unsigned elements,unsigned next_elements,int boundary){
     if(!draws)return 0;
     return boundary || words>=SOURCE_GFX_BOUNDED_WORDS-SOURCE_GFX_BOUNDED_DRAW_RESERVE ||
@@ -261,7 +267,7 @@ struct SourceGpuMesh {struct SourceGpuMesh *next,**link;SourceRenderVertex* vert
     uint16_t* indices;size_t index_capacity;SourceIndexRange* ranges;size_t range_count,range_capacity;
     SourceMeshSkin* skin;};
 struct SourceGpuTexture { struct SourceGpuTexture* next; C3D_Tex texture; size_t bytes; bool vram; };
-enum { CAPTURE_DRAWS=256 };
+enum { CAPTURE_DRAWS=COMMAND_SEGMENT_DRAWS };
 _Static_assert(CAPTURE_DRAWS<=UINT8_MAX+1u,"snapshot owner indices fit in a byte");
 typedef struct SourceGpuInputDraw {
     SourceGpuMesh* mesh;
@@ -312,7 +318,11 @@ static struct {
     unsigned draw_segment_us,gpu_complete_frame_us;
     SourceGpuFenceReport submitted;
     const u32* submitted_list;
-    SourceGpuInputDraw input_draws[CAPTURE_DRAWS];
+    // Diagnostics for the submitted list must remain available until its IRQ,
+    // even while the next segment is being encoded.
+    SourceGpuInputDraw input_draws[2][CAPTURE_DRAWS];
+    unsigned input_bank,submitted_bank,submitted_inputs;
+    bool split_in_flight;
     unsigned input_count, segment_saved_words, compact_binds;
     bool flat_offset_only;
     bool capture_probe,submitted_isolated;
@@ -459,15 +469,15 @@ static int capture_inputs(FILE* file,void* unused) {
     (void)unused;
     // All words are little-endian u32, followed by 16 clip-matrix floats.
     unsigned version=1;
-    for(unsigned i=0;i<gpu.input_count;++i)if(gpu.input_draws[i].strip)version=2;
+    for(unsigned i=0;i<gpu.submitted_inputs;++i)if(gpu.input_draws[gpu.submitted_bank][i].strip)version=2;
     if(gpu.fence_error && source_application_os_is_old_3ds())version=3;
-    const uint32_t header[4]={0x50474854,version,gpu.submitted.serial,gpu.input_count};
+    const uint32_t header[4]={0x50474854,version,gpu.submitted.serial,gpu.submitted_inputs};
     if(capture_bytes(file,header,sizeof(header)))return -1;
-    for(unsigned i=0;i<gpu.input_count;++i){
-        const SourceGpuInputDraw* draw=&gpu.input_draws[i];
+    for(unsigned i=0;i<gpu.submitted_inputs;++i){
+        const SourceGpuInputDraw* draw=&gpu.input_draws[gpu.submitted_bank][i];
         const SourceGpuMesh* mesh=draw->mesh;
-        const C3D_Tex* texture=&gpu.input_draws[draw->texture_owner].texture;
-        const C3D_Mtx* clip=&gpu.input_draws[draw->clip_owner].clip;
+        const C3D_Tex* texture=&gpu.input_draws[gpu.submitted_bank][draw->texture_owner].texture;
+        const C3D_Mtx* clip=&gpu.input_draws[gpu.submitted_bank][draw->clip_owner].clip;
         // Keep THGP v1 byte-compatible. Address conversion and sizing are
         // needed only for an explicit capture or a failed fence.
         unsigned m[24]={
@@ -480,11 +490,11 @@ static int capture_inputs(FILE* file,void* unused) {
             texture->param,texture->lodParam,draw->orthographic,draw->depth_write,draw->alpha_cutoff,draw->cull
         };
         for(unsigned previous=0;previous<i;++previous){
-            unsigned owner=gpu.input_draws[previous].texture_owner;
-            if(gpu.input_draws[owner].texture.data==texture->data){m[16]=0;break;}
+            unsigned owner=gpu.input_draws[gpu.submitted_bank][previous].texture_owner;
+            if(gpu.input_draws[gpu.submitted_bank][owner].texture.data==texture->data){m[16]=0;break;}
         }
         // A failed PICA fence leaves VRAM unavailable for a reliable FS write.
-        const bool omit_vram=version==3 && gpu.input_draws[draw->texture_owner].sampler_vram;
+        const bool omit_vram=version==3 && gpu.input_draws[gpu.submitted_bank][draw->texture_owner].sampler_vram;
         if(omit_vram)m[16]=UINT32_MAX;
         if(capture_bytes(file,m,sizeof(m)) ||
            capture_bytes(file,clip,sizeof(*clip)) ||
@@ -553,7 +563,7 @@ static int wait_for_irq(const char* waiter,unsigned irq) {
 static int wait_for_draw(const char* waiter){
     if(!gpu.submitted.draw)return 0;
     if(wait_for_irq(waiter,DRAW_IRQ))return -1;
-    if(gpu.capture_probe && gpu.submitted_isolated && gpu.input_count){
+    if(gpu.capture_probe && gpu.submitted_isolated && gpu.submitted_inputs){
         gpu.capture_probe=false;
         source_graphics_record_failed_commands(gpu.submitted.serial,gpu.submitted_list,gpu.submitted.list_bytes);
         source_graphics_record_failed_inputs(gpu.submitted.serial,capture_inputs,NULL);
@@ -563,6 +573,13 @@ static int wait_for_draw(const char* waiter){
     return 0;
 }
 
+static void reset_segment(void) {
+    gpu.input_count=gpu.segment_saved_words=0;
+    gpu.segment_packets=gpu.segment_eyes=gpu.segment_indexed=gpu.segment_overlay=0;
+    gpu.segment_first=gpu.segment_last=0;
+    gpu.segment_elements=gpu.segment_largest_draw=gpu.segment_largest_packet=gpu.segment_last_element=0;
+}
+
 static int acquire(const char* waiter) {
     if (!controller() || !gpu.open) { errno=ENODEV; return -1; }
     if(gpu.fence_error){errno=gpu.fence_error;return -1;}
@@ -570,22 +587,29 @@ static int acquire(const char* waiter) {
         if(gpu.pending_eyes && source_graphics_drain_present())return -1;
         if(wait_for_draw(waiter))return -1;
         if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)){errno=EIO;return -1;}
-        gpu.input_count=gpu.segment_saved_words=0;
-        gpu.segment_packets=gpu.segment_eyes=gpu.segment_indexed=gpu.segment_overlay=0;
-        gpu.segment_first=gpu.segment_last=0;
-        gpu.segment_elements=gpu.segment_largest_draw=gpu.segment_largest_packet=gpu.segment_last_element=0;
+        reset_segment();
         gpu.acquired=1;
     }
     return 0;
 }
 
-static void finish(void) {
-    if (!gpu.acquired) return;
+static int end_segment(bool split) {
+    if(gpu.fence_error){errno=gpu.fence_error;return -1;}
+    if(!gpu.acquired)return 0;
+    // Direct GX is unqueued. Keep a single P3D command outstanding and
+    // retire its snapshot before publishing another one or recycling memory.
+    if(gpu.split_in_flight){
+        if(wait_for_draw("city_split"))return -1;
+        gpu.draw_segment_us+=gpu.gpu_previous_draw_us;
+        gpu.split_in_flight=false;
+    }
     u32 size,offset;
     GPUCMD_GetBuffer(NULL,&size,&offset);
-    const unsigned words=gpu.command_buffer_bytes/4-size+offset;
+    const unsigned words=offset; // peak of a single list, including after a split
     if(words>gpu.command_peak_words)gpu.command_peak_words=words;
     if(offset){
+        gpu.submitted_bank=gpu.input_bank;
+        gpu.submitted_inputs=gpu.input_count;
         gpu.submitted_isolated=gpu.bounded_list;
         begin_submission((SourceGpuFenceReport){
             .packets=gpu.segment_packets,.eyes=(gpu.segment_eyes&1)+(gpu.segment_eyes>>1),
@@ -598,9 +622,27 @@ static void finish(void) {
     }
     // Mesh and texture writes flush their own ranges. Flush the finalized
     // command bytes in the GX wrapper. Render targets are never auto-presented.
-    C3D_FrameEnd(GX_CMDLIST_FLUSH);
-    gpu.acquired=0;
+    if(split){
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        const int32_t rejected=__atomic_load_n(&rejected_result,__ATOMIC_ACQUIRE);
+        if(rejected)return fence_failure("city_split_dispatch",rejected);
+        // Keep writes to the next range off the last cache line PICA reads.
+        const unsigned pad=((128-((uintptr_t)gpuCmdBuf&127))&127)/sizeof(u32);
+        if(!gpu.submitted_list || gpuCmdBufOffset || gpuCmdBufSize>=size ||
+           gpuCmdBufSize<pad+COMMAND_PACKET_RESERVE_WORDS)
+            return fence_failure("city_split_buffer",-1);
+        GPUCMD_SetBuffer(gpuCmdBuf+pad,gpuCmdBufSize-pad,0);
+        gpu.split_in_flight=true;
+        gpu.input_bank^=1u;
+        ++gpu.lists.pipelined;
+        reset_segment();
+    }else{
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        gpu.acquired=0;
+    }
+    return 0;
 }
+static void finish(void) { (void)end_segment(false); }
 
 static int transfer(const char* waiter,C3D_RenderTarget* target,u32* output,u32 flags){
     if(!output){errno=ENODEV;return -1;}
@@ -694,7 +736,7 @@ int source_graphics_overlap_phase(int geometry){
     return 0;
 }
 static int present(unsigned eyes){
-    finish();
+    if(end_segment(false))return -1;
     gpu.presenting=(SourcePresentSample){.tag=gpu.next_present_tag,.draws=gpu.draw_calls};
     const bool defer=gpu.defer_next_present&&eyes==2&&!gpu.blur&&gpu.submitted.draw;
     gpu.next_present_tag=0;gpu.defer_next_present=false;
@@ -727,13 +769,27 @@ static int command_room(C3D_RenderTarget* active,unsigned next_elements,int boun
     // can submit thousands of triangles. Preserve the render target while
     // fencing by both list size and vertex/index count.
     const unsigned equivalent_words=offset+gpu.segment_saved_words;
-    const int native_limit=source_graphics_segment_needs_fence(
+    // E starts the first NY chunk earlier. On RU only allow pipelining
+    // inside the existing, more restrictive bounded lists. Each split still
+    // fences its predecessor and keeps the original draw/word/element caps.
+    const bool experiment=CITY_TEST(CITY_OVERLAP) && gpu.eyes==2 && (fast_city_cpu || gpu.bounded_list);
+    const bool earlier=experiment && fast_city_cpu && !gpu.bounded_list &&
+        !gpu.lists.pipelined && gpu.segment_packets>=64;
+    const int native_limit=earlier || source_graphics_segment_needs_fence(
         equivalent_words,equivalent_words<=size?size-equivalent_words:0,gpu.segment_packets,gpu.segment_elements,next_elements,boundary);
     if(!native_limit && (!gpu.bounded_list || !source_graphics_bounded_needs_fence(
         equivalent_words,gpu.segment_packets,gpu.segment_elements,next_elements,boundary)))return 0;
-    finish(); // submit this segment without presenting a partial eye/frame
-    if(acquire(__func__))return -1; // fence the segment before reusing its commands
-    gpu.draw_segment_us+=gpu.gpu_previous_draw_us;
+    // Only the New 3DS fast stereo city path uses the spare tail. Keep
+    // eye/HUD transitions, isolated lists and full-arena resets serialized.
+    const bool pipeline=(fast_city_cpu || experiment) && gpu.eyes==2 && !boundary &&
+        gpu.command_buffer_bytes==COMMAND_BUFFER_BYTES && (!gpu.bounded_list || experiment) &&
+        !single_draw_requested && !gpu.capture_probe && !gpu.blur &&
+        source_graphics_split_has_room(size,offset);
+    if(end_segment(pipeline))return -1;
+    if(!pipeline){
+        if(acquire(__func__))return -1;
+        gpu.draw_segment_us+=gpu.gpu_previous_draw_us;
+    }
     if(!C3D_FrameDrawOn(active)){errno=EIO;return -1;}
     ++gpu.command_recycles;
     return 0; // retain both color/depth buffers and original packet order
@@ -786,7 +842,7 @@ static void draw_touch_controls(void) {
             }
         }
     }
-    GSPGPU_FlushDataCache(fb, SOURCE_TOUCH_WIDTH * SOURCE_TOUCH_HEIGHT * sizeof(*fb));
+    if (!source_application_os_is_old_3ds()) GSPGPU_FlushDataCache(fb, SOURCE_TOUCH_WIDTH * SOURCE_TOUCH_HEIGHT * sizeof(*fb));
     gfxScreenSwapBuffers(GFX_BOTTOM, false);
 }
 void source_graphics_controls_text(const char* text) {
@@ -810,7 +866,7 @@ void source_graphics_controls_text(const char* text) {
         }
         x += 8;
     }
-    GSPGPU_FlushDataCache(fb, SOURCE_TOUCH_WIDTH * SOURCE_TOUCH_HEIGHT * sizeof(*fb));
+    if (!source_application_os_is_old_3ds()) GSPGPU_FlushDataCache(fb, SOURCE_TOUCH_WIDTH * SOURCE_TOUCH_HEIGHT * sizeof(*fb));
     gfxScreenSwapBuffers(GFX_BOTTOM, false);
 }
 static C3D_RenderTarget* create_eye_target(void) {
@@ -829,7 +885,11 @@ int source_graphics_open(void) {
     if (!controller()) return -1;
     if (gpu.open) { errno=EALREADY; return -1; }
     __atomic_store_n(&rejected_result,0,__ATOMIC_RELEASE);
-    gfxInitDefault();
+    // Keep scan-out buffers off the small Old 3DS linear heap. Allocate
+    // both screens in their final formats before creating render targets.
+    if(source_application_os_is_old_3ds())
+        gfxInit(GSP_BGR8_OES, GSP_RGB565_OES, true);
+    else gfxInitDefault();
     if (!gfxGetFramebuffer(GFX_TOP,GFX_LEFT,NULL,NULL)) { gfxExit();errno=ENODEV;return -1; }
     gpu.command_buffer_bytes = source_application_os_is_old_3ds() ? OLD_COMMAND_BUFFER_BYTES : COMMAND_BUFFER_BYTES;
     if (!C3D_Init(gpu.command_buffer_bytes)) { gfxExit();errno=ENOMEM;return -1; }
@@ -948,7 +1008,7 @@ void source_graphics_debug_text(const char* text){
     if(!controller()||!gpu.open||!text)return;
     if(!*text){draw_touch_controls();return;}
     if(!gpu.console_ready){consoleInit(GFX_BOTTOM,NULL);gpu.console_ready=1;}printf("\x1b[2J\x1b[H%s",text);
-    u16 w,h;u8* fb=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,&w,&h);if(fb)GSPGPU_FlushDataCache(fb,(size_t)w*h*sizeof(u16));
+    u16 w,h;u8* fb=gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,&w,&h);if(fb&&!source_application_os_is_old_3ds())GSPGPU_FlushDataCache(fb,(size_t)w*h*sizeof(u16));
 }
 int source_graphics_stream_write_reserved(SourceGpuMesh** handle,size_t count,size_t index_count,size_t range_count,
                                          SourceStreamWriter write,void* context,SourceStreamCapacity* capacity){
@@ -1652,7 +1712,7 @@ static int encode_eye(const SourceDrawPacket* packets,size_t first,size_t end,si
                 gpu.segment_largest_packet=gpu.segment_last;
             }
             if(gpu.input_count>=CAPTURE_DRAWS){finish();errno=EOVERFLOW;return -1;}
-            SourceGpuInputDraw* input=&gpu.input_draws[gpu.input_count];
+            SourceGpuInputDraw* input=&gpu.input_draws[gpu.input_bank][gpu.input_count];
             input->mesh=p->mesh;
             input->indices=draw_indices;
             // A snapshot may outlive the caller's packet array. Keep only

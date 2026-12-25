@@ -1,6 +1,10 @@
 #include <source_port/native_world.h>
+#include <source_port/city_matrix.h>
+#include <source_port/memory.h>
+#include <source_port/render_options.h>
 #include <source_port/material_animation.h>
 #include <source_port/application_os.h>
+#include <source_port/launch_paths.h>
 #include <source_port/graphics.h>
 #include <source_port/native_projection.h>
 #include <source_port/native_renderer.h>
@@ -19,7 +23,7 @@ namespace {
 // traversal on New 3DS despite having only 974 static sectors.
 constexpr std::size_t WorldPartitionSectorThreshold=1400;
 void freeze_scenery(SourcePort::SceneAsset& scene){
-    if(!source_application_os_is_old_3ds())return;
+    if(!source_application_os_is_old_3ds() || SourcePort::FullOldFreeSkate())return;
     for(auto& material:scene.materials){
         const unsigned flags=1|2|(1u<<11);
         if(material.color_wibble.empty() && std::none_of(material.passes.begin(),material.passes.end(),
@@ -52,24 +56,44 @@ void CNativeSector::plat_set_shatter(bool on){if(on&&mp_geom)Shatter(mp_geom);sh
 CSector* CNativeSector::plat_clone(bool,CScene*){auto* clone=new CNativeSector;clone->shatter_=shatter_;clone->m_light_group=m_light_group;return clone;} // original CSector::clone owns geom/collision copying
 CNativeScene::CNativeScene(int bits):CScene(bits),majority_(128,128,128,128){mp_tex_dict=nullptr;m_id=0;m_coll_filename[0]=m_add_coll_filename[0]=0;}
 CNativeScene::~CNativeScene(){SourcePort::ForgetProjectionScene(this);}
-bool CNativeScene::Assign(std::shared_ptr<SourcePort::SceneAsset> asset,CTexDict* dict,bool sky,bool dictionary,const char* scene_name){
+bool CNativeScene::Assign(std::shared_ptr<SourcePort::SceneAsset> asset,CTexDict* dict,bool sky,bool dictionary,const char* scene_name,SourcePort::SceneSignature signature){
     if(asset_||!asset)return false;asset_=std::move(asset);mp_tex_dict=dict;m_sky=sky;
     std::shared_ptr<const SourcePort::StaticWorldMaterials> material_groups;
     if(!dictionary)freeze_scenery(*asset_);
     if(!sky&&!dictionary){
         if(auto* native=dynamic_cast<CNativeTexDict*>(dict))native->EnableOpaqueWorldMipmaps(asset_->materials,scene_name);
-        material_groups=std::make_shared<const SourcePort::StaticWorldMaterials>(*asset_,dict);
     }
     const std::string_view path=scene_name?scene_name:"";
     const auto basename=path.substr(path.find_last_of("/\\")+1);
     partition_world_=asset_->sectors.size()>=WorldPartitionSectorThreshold||
         (!sky&&!dictionary&&source_application_os_is_old_3ds()&&asset_->sectors.size()>=350)||
         (!sky&&!dictionary&&source_application_os_is_new_3ds()&&strcasecmp(basename.data(),"RU.scn.xbx")==0);
+    const bool prepare=CITY_TEST(CITY_PREPARE)&&source_application_os_is_new_3ds()&&
+        partition_world_ && !dictionary && !sky && source_render_options()->performance &&
+        (!strcasecmp(basename.data(),"NY.scn.xbx")||!strcasecmp(basename.data(),"RU.scn.xbx"));
+    std::shared_ptr<SourcePort::CityBake> baked;
+    if(prepare&&CITY_TEST(CITY_BAKED)&&CITY_TEST(CITY_ATLAS)&&!CITY_TEST(CITY_TEXTURE64))
+        baked=SourcePort::CityBake::Load(!strcasecmp(basename.data(),"NY.scn.xbx")?"lods/ny.3wb":"lods/ru.3wb",signature,*asset_);
+    if(!sky&&!dictionary)
+        material_groups=std::make_shared<const SourcePort::StaticWorldMaterials>(*asset_,dict,
+            prepare&&CITY_TEST(CITY_ATLAS)&&!CITY_TEST(CITY_TEXTURE64),std::move(baked));
+    // Budget CPU geometry separately from the native GPU buffer pool.
+    const std::size_t budget=(prepare&&!strcasecmp(basename.data(),"RU.scn.xbx")?7u:5u)*1024*1024;
+    std::size_t remaining=budget,prepared=0;
+    const auto started=prepare?source_clock_now():0;
     for(std::size_t i=0;i<asset_->sectors.size();++i){auto* sector=new CNativeSector;sector->SetChecksum(asset_->sectors[i].checksum);auto* geom=new CNativeGeom;
         Dbg_Assert(geom->Assign(asset_,{i},dict,sky,dictionary));geom->SetScene(this);
         geom->SetStaticWorldMaterials(material_groups);
         if(partition_world_)geom->EnableStaticWorldPartition();
-        sector->SetGeom(geom);AddSector(sector);}
+        sector->SetGeom(geom);AddSector(sector);
+        if(prepare && remaining>512 &&
+           Mem::Manager::sHandle().BottomUpHeap()->ParentRegion()->MemAvailable()>12*1024*1024)
+            prepared+=geom->PrepareCityGeometry(remaining);
+    }
+    if(prepare){
+        SourcePort::Log("STATIC_PLAN meshes=%zu estimated_bytes=%zu bind_ms=%u",prepared,budget-remaining,
+            unsigned(SourcePort::ScaleClockTicks(source_clock_now()-started,source_clock_frequency(),1000)));
+    }
     bounds();return true;
 }
 bool CNativeScene::Add(std::shared_ptr<SourcePort::SceneAsset> asset){
@@ -121,7 +145,7 @@ CScene* CEngine::s_plat_load_scene(const char* name,CTexDict* dict,bool super,bo
     if(world) SourcePort::LoadSceneLods(name,signature,*asset);
     const auto lods=source_clock_now();
     unsigned bits=1;while(bits<12&&(1u<<bits)<asset->sectors.size()*2)++bits;auto* scene=new CNativeScene(bits);
-    scene->SetInSuperSectors(super);Dbg_Assert(scene->Assign(std::move(asset),dict,sky,dictionary,name));
+    scene->SetInSuperSectors(super);Dbg_Assert(scene->Assign(std::move(asset),dict,sky,dictionary,name,signature));
     if (measure_memory) {
         SourcePort::Log("OLD_SCENE_RAM parse_bytes=%d lod_and_bind_bytes=%d scene=%s",
             after_parse - before, root_bytes() - after_parse, name);

@@ -7,6 +7,8 @@
 #include <limits>
 #ifdef __3DS__
 #include <malloc.h>
+#include <source_port/old_heap.h>
+extern "C" unsigned int __ctru_linear_heap_size, source_old_commit_limit, source_old_commit_used;
 extern "C" unsigned int __ctru_heap_size;
 #endif
 
@@ -85,7 +87,10 @@ void* AcquireEngineArena() {
         constexpr std::size_t maximum_arena=48u*1024u*1024u;
         Dbg_MsgAssert(__ctru_heap_size>=native_reserve+minimum_arena,
             ("Insufficient Old 3DS application heap: %u bytes",__ctru_heap_size));
-        arena_size=std::min(maximum_arena,std::size_t(__ctru_heap_size)-native_reserve);
+        // Preserve additional space for native renderer and allocator metadata.
+        const std::size_t extra=__ctru_heap_size>SOURCE_OLD_APP_CAP_BYTES ?
+            std::min<std::size_t>(2*1024*1024,(__ctru_heap_size-SOURCE_OLD_APP_CAP_BYTES)/4) : 0;
+        arena_size=std::min(maximum_arena,std::size_t(__ctru_heap_size)-native_reserve-extra);
     }
 #endif
     arena_storage = std::malloc(arena_size + 15);
@@ -94,9 +99,29 @@ void* AcquireEngineArena() {
     return reinterpret_cast<void*>(arena_start);
 }
 std::size_t EngineArenaCapacity(){return arena_size;}
+// Spare capacity outside the original arena. Do not count it a second
+// time when making admission decisions for the scene cache.
+std::size_t OldNativeCacheSpace(){
+#ifdef __3DS__
+    if (arena_size && source_application_os_is_old_3ds()) {
+        const auto used=std::size_t(mallinfo().uordblks);
+        // Keep malloc headroom for transient level resources and streaming.
+        // Old CIA also has a native heap outside the 37 MiB engine arena.
+        const std::size_t reserve=arena_size>32u*1024*1024 ? 2560*1024 : 1536*1024;
+        if (__ctru_heap_size>used+reserve) return __ctru_heap_size-used-reserve;
+    }
+#endif
+    return 0;
+}
 void ReportOldConsoleHeap() {
 #ifdef __3DS__
     if (!source_application_os_is_new_3ds()) {
+        static bool reported=false;
+        if(!reported) {
+            reported=true;
+            Log("OLD_COMMIT limit=%u used_at_launch=%u app=%u linear=%u",source_old_commit_limit,
+                source_old_commit_used,__ctru_heap_size,__ctru_linear_heap_size);
+        }
         const auto usage = mallinfo();
         Log("OLD_APP_HEAP arena_bytes=%zu libc_used_bytes=%zu libc_committed_bytes=%zu heap_limit_bytes=%u",
             arena_size, std::size_t(usage.uordblks), std::size_t(usage.arena), __ctru_heap_size);

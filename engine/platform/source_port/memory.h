@@ -8,6 +8,7 @@ constexpr std::size_t EngineArenaSize = 64u * 1024u * 1024u;
 void* AcquireEngineArena();
 std::size_t EngineArenaCapacity();
 void ReportOldConsoleHeap();
+std::size_t OldNativeCacheSpace();
 void ReleaseEngineArena();
 void EngineMemoryReady(bool ready);
 bool EngineMemoryIsReady();

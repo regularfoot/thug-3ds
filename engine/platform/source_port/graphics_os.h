@@ -84,8 +84,9 @@ enum {
     SOURCE_GFX_BOUNDED_DRAWS=72,
 };
 int source_graphics_bounded_needs_fence(unsigned words,unsigned draws,unsigned elements,unsigned next_elements,int boundary);
+int source_graphics_split_has_room(unsigned size,unsigned offset);
 typedef struct SourceGraphicsLists {
-    unsigned count, peak_words, peak_draws, peak_elements;
+    unsigned count, peak_words, peak_draws, peak_elements, pipelined;
 } SourceGraphicsLists;
 SourceGraphicsLists source_graphics_frame_lists(void);
 enum SourcePicaBarrier {

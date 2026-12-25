@@ -1,7 +1,9 @@
+#include <source_port/city_matrix.h>
 #include <source_port/stereo.h>
 #include <source_port/audio.h>
 #include <source_port/native_renderer.h>
 #include <source_port/application_os.h>
+#include <source_port/input_os.h>
 #include <source_port/native_world.h>
 #include <source_port/native_occlusion.h>
 #include <source_port/native_projection.h>
@@ -35,9 +37,6 @@
 #include <sk/modules/skate/gamemode.h>
 #include <sk/objects/skater.h>
 #include <gel/components/modelcomponent.h>
-#endif
-#ifdef THUG_EXPORT_TEST_SAVE
-namespace SourcePort {void ExportRequestedTestSave();}
 #endif
 namespace {
 #ifdef __3DS__
@@ -498,7 +497,7 @@ struct FrameProfile {
 };
 struct Renderer {
     SourcePort::WorldMeshRetention mesh_retention{4*1024*1024};
-    SourcePort::WorldMeshRetention old_mesh_retention{768*1024};
+    SourcePort::WorldMeshRetention old_mesh_retention{1536*1024};
     std::vector<std::unique_ptr<SourcePort::NativeWorldBatch>> worlds;
     std::vector<SourcePort::WorldBatch> batches;
     SourcePort::WorldOcclusion occlusion;
@@ -525,11 +524,9 @@ bool old_slam_city(){
     static const auto slam=Crc::GenerateCRCFromString("SJ");
     return Nx::CEngine::sGetScene(slam)!=nullptr;
 }
-SourcePort::WorldView viewport(Nx::CViewport* port,unsigned index,bool full_arena){
+SourcePort::WorldView viewport(Nx::CViewport* port,unsigned index){
     auto* camera=port->GetCamera();Dbg_Assert(camera);SourcePort::WorldView view;view.axes=camera->GetMatrix();view.position=camera->GetPos();view.hfov=camera->GetAdjustedHFOV();
     view.aspect=port->GetAspectRatio();view.near_clip=camera->GetNearClipPlane();view.far_clip=camera->GetFarClipPlane();view.viewport=index;
-    // Gameplay visibility and the raster view share the arena camera plane.
-    if(full_arena)view.far_clip=std::min(view.far_clip,12000.f);
     view.performance=source_render_options()->performance;
     view.x=std::clamp(int(port->GetOriginX()*400),0,399);view.y=std::clamp(int(port->GetOriginY()*240),0,239);
     view.width=std::clamp(int(port->GetWidth()*400),1,400-int(view.x));view.height=std::clamp(int(port->GetHeight()*240),1,240-int(view.y));
@@ -596,6 +593,7 @@ void CEngine::s_plat_render_world(){
     bool local_arrays=false;
     bool strip_city=false, city_stereo=false;
     bool level_dense_walls=false, trial_dense_walls=false;
+    const bool full_old=SourcePort::FullOldFreeSkate();
     const bool old_arena=old_slam_city();
 #ifdef __3DS__
     bool vancouver=sGetScene(Crc::GenerateCRCFromString("VC"))!=nullptr;
@@ -604,8 +602,9 @@ void CEngine::s_plat_render_world(){
     renderer->vancouver_early=false;
     renderer->benchmark_scene=0;
     auto* game=Mdl::Skate::Instance();
-    const bool old_gameplay=count==1 && SourcePort::OldFreeSkateAmbientDisabled() && !game->GetGameMode()->IsFrontEnd();
+    const bool old_gameplay=count==1 && SourcePort::OldFreeSkate() && !game->GetGameMode()->IsFrontEnd();
     if(old_gameplay){
+        level_dense_walls=vancouver || sGetScene(Crc::GenerateCRCFromString("HI")) || sGetScene(Crc::GenerateCRCFromString("NY"));
         static const auto moscow=Crc::GenerateCRCFromString("RU");
         renderer->watch_moscow=sGetScene(moscow)!=nullptr || old_arena;
         if(auto* skater=game->GetLocalSkater())
@@ -642,7 +641,8 @@ void CEngine::s_plat_render_world(){
         }
     }
 #endif
-    for(int i=0;i<count;++i){auto* port=CViewportManager::sGetActiveViewport(i);if(!port||!port->GetCamera())continue;auto view=viewport(port,i,old_arena);if(i==0){renderer->profile.far_clip=view.far_clip;renderer->profile.camera_position=view.position;}
+    for(int i=0;i<count;++i){auto* port=CViewportManager::sGetActiveViewport(i);if(!port||!port->GetCamera())continue;auto view=viewport(port,i);
+        if(i==0){renderer->profile.far_clip=view.far_clip;renderer->profile.camera_position=view.position;}
 #ifdef __3DS__
         if(i==0 && renderer->route.running && renderer->route.turn){
             const auto step=SourcePort::PerformanceRouteStep();
@@ -663,7 +663,8 @@ void CEngine::s_plat_render_world(){
             }
         }
         if(vancouver){
-            view.hide_vancouver_ambient=SourcePort::HideVancouverAmbient();
+            view.hide_vancouver_ambient=!full_old&&SourcePort::HideVancouverAmbient();
+            if(full_old)view.ambient_counts=&renderer->profile.ambient;
             auto& route=renderer->route;
             if(route.running&&route.ambient&&i==0){
                 const auto step=SourcePort::PerformanceRouteStep();
@@ -682,6 +683,11 @@ void CEngine::s_plat_render_world(){
             batches.reserve(1400);
         }
         auto& occlusion=renderer->occlusion;
+        bool lite=false;
+#ifdef __3DS__
+        lite=SourcePort::ReducedNewScenery() && count==1 && local_model &&
+             !game->GetGameMode()->IsFrontEnd() && view.performance;
+#endif
         const bool fast_city=city_stereo && SourcePort::UseOptimizedFramePath(SourcePort::PerformanceRouteStep());
         view.use_source_strips=city_stereo&&SourcePort::SourceStripsEnabled(SourcePort::PerformanceRouteStep());
         view.prepare_source_strips=strip_city&&(SourcePort::CompareSourceStrips()||SourcePort::SourceStripsEnabled(0));
@@ -689,9 +695,11 @@ void CEngine::s_plat_render_world(){
 #ifdef __3DS__
         old_skate=old_gameplay && local_model && view.performance;
 #endif
-        source_graphics_fast_index_commands(fast_city || old_skate);
-        view.refine_static_leaves=old_skate || (fast_city && SourcePort::CityCpuFast(SourcePort::PerformanceRouteStep()));
-        view.keep_turn_buffers=fast_city && !local_arrays && SourcePort::KeepTurnBuffers();
+        source_graphics_fast_index_commands(fast_city || old_skate || lite);
+        view.refine_static_leaves=old_skate || lite || (fast_city && SourcePort::CityCpuFast(SourcePort::PerformanceRouteStep()));
+        // Both city turns revisit still-owned geometry after more than 120 frames.
+        // Leave pressure eviction and the two memory reserves active.
+        view.keep_turn_buffers=(fast_city || lite) && SourcePort::KeepTurnBuffers();
         // Moscow uses the same CPU gather, with its existing GPU submission path.
         source_graphics_city_cpu(view.refine_static_leaves && !local_arrays,SourcePort::CompareCityCpu());
         // Citro3D's tilted projection has a horizontal view-space translation
@@ -717,10 +725,6 @@ void CEngine::s_plat_render_world(){
 #endif
         if(view.performance){
             const bool old_console = source_application_os_is_old_3ds();
-#ifdef __3DS__
-            if (old_console && !Mdl::Skate::Instance()->GetGameMode()->IsFrontEnd())
-                view.static_world_radius=old_skate ? (vancouver ? 1450.f : 2100.f) : 2800.f;
-#endif
             if(!old_console&&SourcePort::CpuMeshCacheEnabled())view.mesh_retention=&renderer->mesh_retention;
             view.direct_partition_gather=!old_console || old_skate;
             // Reuse the proven two-eye conservative bounds in mono, too.
@@ -728,7 +732,7 @@ void CEngine::s_plat_render_world(){
             view.backface_static=true;
             view.occlude_static_cells=true;
             view.static_detail_pixels=old_console ? 8.f : 6.f;
-            view.static_prop_radius=old_console ? 2750.f : 4000.f;
+            if(!old_console)view.static_prop_radius=4000.f;
             view.small_props_only=true;
             if(city_stereo)view.city_prop_radius=3500.f;
             if(fast_city){
@@ -742,6 +746,9 @@ void CEngine::s_plat_render_world(){
             view.static_lod_pixels=2.5f;
             view.static_lod_min_distance=1350.f;
             if(fast_city){view.static_lod_pixels=4.f;view.static_lod_min_distance=900.f;}
+            // Use existing seam-checked reduced meshes, keeping the draw radius
+            // and the per-eye viewport unchanged. Only the LOD threshold moves.
+            if(fast_city && CITY_TEST(CITY_LOD)){view.static_lod_pixels=9.f;view.static_lod_min_distance=450.f;}
             view.local_model=local_model;
             view.local_arrays=local_arrays;
 #ifdef __3DS__
@@ -773,30 +780,43 @@ void CEngine::s_plat_render_world(){
             view.test_player_skin=view.gpu_skin&&(fast_city||SourcePort::TestPlayerSkinning());
             if(old_skate){
                 view.prune_occluders=true;
-                view.static_detail_pixels=12.f;
-                view.static_prop_radius=1300.f;
-                view.static_lod_pixels=4.f;
-                view.static_lod_min_distance=750.f;
                 view.reuse_pose_vertices=true;
+                view.distant_ped_poses=full_old;
                 view.gpu_skin=true;
                 view.test_player_skin=true;
                 view.old_player_lod=true;
+                view.keep_turn_buffers=true;
+                view.defer_cold_runs=true;
+                view.reuse_static_prefix=SourcePort::ReuseStaticPrefix();
                 view.local_arrays=sGetScene(Crc::GenerateCRCFromString("RU"))!=nullptr;
             }
+            if(lite){
+                view.reduced_new_scenery=true;
+                view.prune_occluders=true;
+                view.static_detail_pixels=36.f;
+                view.static_lod_pixels=8.f;
+                view.static_lod_min_distance=450.f;
+                view.defer_cold_runs=true;
+                view.reuse_static_prefix=SourcePort::ReuseStaticPrefix();
+                view.distant_ped_poses=SourcePort::DistantPedPoses();
+            }
             if(old_console && !game->GetGameMode()->IsFrontEnd()){
-                // Distances are to the nearest edge of a sector. Large silhouettes
-                // and sky survive independently of the prop budget.
-                switch(game->m_requested_level){
-                    case 0x09a44ec8: view.static_world_radius=3800.f; break; // Slam City Jam
-                    case 0x0d0f0229: view.static_world_radius=1550.f; break; // Vancouver
-                    case 0x7276630a: case 0x9db7727c: view.static_world_radius=1950.f; break; // NY, RU
-                    case 0x399bd4e8: view.static_world_radius=2000.f; break; // Hawaii
-                    case 0x8ca30405: case 0xa7ff414b: view.static_world_radius=2800.f; break; // School II, Hangar
-                    default: view.static_world_radius=2200.f; break;
+                // Both profiles keep the camera's authored clip planes. Only
+                // the optional short profile adds the old radial cutoffs.
+                const bool compact=source_input_compact_view();
+                if(compact){
+                    switch(game->m_requested_level){
+                        case 0x09a44ec8: view.static_world_radius=3800.f; break; // Slam City Jam
+                        case 0x0d0f0229: view.static_world_radius=1550.f; break; // Vancouver
+                        case 0x7276630a: case 0x9db7727c: view.static_world_radius=1950.f; break; // NY, RU
+                        case 0x399bd4e8: view.static_world_radius=2000.f; break; // Hawaii
+                        case 0x8ca30405: case 0xa7ff414b: view.static_world_radius=2800.f; break; // School II, Hangar
+                        default: view.static_world_radius=2200.f; break;
+                    }
+                    view.preserve_arena_landmarks=old_arena;
+                    view.static_prop_radius=old_arena?1500.f:1150.f;
                 }
-                view.preserve_arena_landmarks=old_arena;
-                view.static_detail_pixels=16.f;
-                view.static_prop_radius=old_arena?1500.f:1150.f;
+                view.static_detail_pixels=old_skate&&!compact?36.f:16.f;
                 view.static_lod_pixels=8.f;
                 view.static_lod_min_distance=450.f;
                 view.mesh_retention=&renderer->old_mesh_retention;
@@ -815,7 +835,8 @@ void CEngine::s_plat_render_world(){
         if (old_gameplay && i==0 && (renderer->profile.frame+1)%128==0) {
             const auto sky_batches=std::count_if(batches.begin(),batches.end(),
                 [](const auto& batch){return batch.sky;});
-            SourcePort::Log("OLD_SKY arena=%d original_batches=%u",old_arena,unsigned(sky_batches));
+            SourcePort::Log("OLD_SKY arena=%d original_batches=%u view=%s world_radius=%.0f prop_radius=%.0f",old_arena,unsigned(sky_batches),
+                source_input_compact_view()?"short":"original",view.static_world_radius,view.static_prop_radius);
         }
 #endif
         if(strip_city&&!local_arrays&&view.performance&&view.position[Y]<0){
@@ -825,13 +846,13 @@ void CEngine::s_plat_render_world(){
         renderer->profile.occluded_meshes+=occlusion.HiddenMeshes();
         renderer->profile.occluded_triangles+=occlusion.HiddenTriangles();
         renderer->profile.End(FrameProfile::Geometry);
-        std::vector<SourcePort::WorldBatch> splats;if(source_render_options()->detailed_shadows)SourcePort::GatherOriginalProjectedShadows(view,now,splats);if(!source_application_os_is_old_3ds()){SourcePort::EffectRenderScope effects(view,splats);TextureSplatRender();}
+        std::vector<SourcePort::WorldBatch> splats;if(source_render_options()->detailed_shadows)SourcePort::GatherOriginalProjectedShadows(view,now,splats);if(full_old||!source_application_os_is_old_3ds()){SourcePort::EffectRenderScope effects(view,splats);TextureSplatRender();}
         renderer->profile.End(FrameProfile::Projection);
         auto transparent=std::find_if(batches.begin(),batches.end(),[](const auto& b){return !b.sky&&!b.opaque;});
         std::size_t sorted_prefix=material_sorted?std::size_t(transparent-batches.begin()):0;
         batches.insert(transparent,std::make_move_iterator(splats.begin()),std::make_move_iterator(splats.end()));
         const auto before_effects=batches.size();
-        if(!source_application_os_is_old_3ds() && !SourcePort::OmitTurnEffects(SourcePort::PerformanceRouteStep())){
+        if((full_old||!source_application_os_is_old_3ds()) && !SourcePort::OmitTurnEffects(SourcePort::PerformanceRouteStep())){
             SourcePort::EffectRenderScope effects(view,batches);
             ShatterRender();
             const auto legacy_begin=batches.size();
@@ -840,7 +861,7 @@ void CEngine::s_plat_render_world(){
                 view.ambient_counts->legacy_elements+=unsigned(batches[j].ElementCount());
             Dbg_Assert(mp_particle_manager&&mp_weather);
             mp_particle_manager->RenderParticles();
-            if(source_render_options()->atmospheric_effects&&!view.hide_vancouver_ambient){
+            if((full_old||source_render_options()->atmospheric_effects)&&!view.hide_vancouver_ambient){
                 const auto weather_begin=batches.size();
                 mp_weather->Render();
                 if(view.ambient_counts)for(auto j=weather_begin;j<batches.size();++j)
@@ -848,6 +869,10 @@ void CEngine::s_plat_render_world(){
             }
         }
 #ifdef __3DS__
+        if(old_gameplay && i==0 && (renderer->profile.frame+1)%128==0)
+            SourcePort::Log("OLD_FREE_SKATE ambient=%s ped_parts=%u fx_batches=%u fountains=%u water_elements=%u",
+                full_old?"full":"compact",renderer->profile.detail.ped_visible,unsigned(batches.size()-before_effects),
+                renderer->profile.ambient.fountain_visible,renderer->profile.ambient.fountain_elements);
         if(view.upload_trace)renderer->route.turn->fx_batches=unsigned(batches.size()-before_effects);
 #else
         (void)before_effects;
@@ -862,7 +887,7 @@ void CEngine::s_plat_render_world(){
             const auto coalesce_started=source_clock_now();
             SourcePort::CoalesceOpaqueWorldBatches(batches,sorted_prefix);
             const auto group_started=source_clock_now();
-            unsigned saved=SourcePort::GroupScreenDisjointWorldBatches(view,batches);
+            unsigned saved=SourcePort::GroupScreenDisjointWorldBatches(view,batches,true,CITY_TEST(CITY_DENSE));
             const unsigned window_savings=view.wide_static_groups?SourcePort::GroupStaticMaterialWindows(view,batches):0;
             saved+=window_savings;
             renderer->profile.grouped_draws_saved+=saved;
@@ -990,6 +1015,9 @@ void CEngine::s_plat_post_render(){
         renderer->route.Begin(renderer->benchmark_scene,stereo>0);
     }
     const auto now=source_clock_now();
+    if(profile.frame%32==0 && source_graphics_frame_lists().pipelined)
+        SourcePort::Log("CITY_PIPELINE n=%u splits=%u lists=%u",profile.frame,
+            source_graphics_frame_lists().pipelined,source_graphics_frame_lists().count);
     if(renderer->watch_moscow) {
         const auto lists=source_graphics_frame_lists();
         renderer->moscow_peak_geometry=std::max(renderer->moscow_peak_geometry,profile.elements);
@@ -1022,9 +1050,6 @@ void CEngine::s_plat_post_render(){
             renderer->profile.detail.local_parts,renderer->profile.detail.local_triangles);
     }
 #endif
-#ifdef THUG_EXPORT_TEST_SAVE
-    SourcePort::ExportRequestedTestSave();
-#endif
 }
 void CEngine::s_plat_set_color_buffer_clear(bool){
     // Match the original PC/Xbox callback, which leaves clearing enabled.
@@ -1032,7 +1057,6 @@ void CEngine::s_plat_set_color_buffer_clear(bool){
 }
 void CEngine::s_plat_set_letterbox(bool on){Dbg_Assert(renderer);renderer->letterbox=on;}
 bool CEngine::s_plat_is_visible(Mth::Vector& sphere,float radius){
-    const bool full_arena=old_slam_city();
-    for(int i=0;i<CViewportManager::sGetNumActiveViewports();++i){auto* port=CViewportManager::sGetActiveViewport(i);if(port&&port->GetCamera()){auto copy=sphere;copy[3]=radius;if(SourcePort::SphereVisible(viewport(port,i,full_arena),copy))return true;}}return false;
+    for(int i=0;i<CViewportManager::sGetNumActiveViewports();++i){auto* port=CViewportManager::sGetActiveViewport(i);if(port&&port->GetCamera()){auto copy=sphere;copy[3]=radius;if(SourcePort::SphereVisible(viewport(port,i),copy))return true;}}return false;
 }
 }

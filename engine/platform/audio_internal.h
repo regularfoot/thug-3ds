@@ -32,6 +32,7 @@ struct Voice {
     std::size_t sample_at=0;
     bool Next(float* frame);
     void Begin();
+    bool SkipEffect(std::size_t frames);
     // Output frames missed after playback starts because the file queue ran dry.
     std::size_t Mix(float* stereo,std::size_t frames,float gain=1);
 };
@@ -45,6 +46,7 @@ void MixStreams(float* stereo,std::size_t frames);
 void StopNativeStreams();
 void ResetNativeStreamCatalogs();
 void SetNativeReverb(float level,int mode,bool instant);
+bool KeepOldSkatingEffect(const char* name, std::size_t bytes, std::size_t used, int free_after_read);
 std::shared_ptr<Sample> LoadEffect(const char* name);
 void VolumePair(Sfx::sVolume* volume,float& left,float& right);
 }

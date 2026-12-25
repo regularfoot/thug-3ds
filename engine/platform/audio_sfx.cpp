@@ -1,15 +1,19 @@
+#include <source_port/city_matrix.h>
 // Native sound-device layer beneath the WHOLE original CSfxManager. Resource
 // keys, positional volume, event IDs, priorities and control IDs stay original.
 #include <core/defines.h>
 #include <gel/soundfx/soundfx.h>
 #include <gel/music/music.h>
 #include <source_port/audio.h>
+#include <source_port/memory.h>
+#include <strings.h>
 #include <source_port/application_os.h>
 #include <source_port/thread_os.h>
 #include <sys/file/filesys.h>
 #include <gel/soundfx/sdl/ima.h>
 #include "audio_internal.h"
 #include <algorithm>
+#include <cmath>
 #include <vector>
 namespace {
 constexpr std::size_t budget=24*1024*1024;
@@ -54,6 +58,36 @@ bool wave(const char* name,std::vector<unsigned char>& raw,unsigned& rate,bool& 
 }
 }
 namespace SourcePort {
+// The level loader already validates these compressed bytes. Keep frequently
+// restarted wheel and impact sounds with the level instead of reopening its
+// archive on every terrain transition. Other samples stay disk-backed.
+bool KeepOldSkatingEffect(const char* name, std::size_t bytes, std::size_t used, int free_after_read) {
+    constexpr std::size_t limit=2304*1024;
+    if (free_after_read<6*1024*1024 || used>=limit || !bytes || bytes>limit-used) return false;
+    const char* leaf=name;
+    for (const char* p=name; *p; ++p) if (*p=='/' || *p=='\\') leaf=p+1;
+    if (!strcasecmp(leaf,"wheels01")) return true;
+    const auto category=[&](const char* folder, std::size_t n) {
+        return !strncasecmp(name,folder,n) && (name[n]=='/' || name[n]=='\\');
+    };
+    if (category("terrains",8)) return !strncasecmp(leaf,"roll",4) || bytes<=40*1024;
+    if (category("shared",6) || category("skater",6)) {
+        const auto subfolder=[&](const char* folder, std::size_t n) {
+            const char* part=name+7;
+            return std::size_t(leaf-part)==n+1 && !strncasecmp(part,folder,n) &&
+                   (part[n]=='/' || part[n]=='\\');
+        };
+        if (category("shared",6)) {
+            if (subfolder("water",5) && !strcasecmp(leaf,"FallWater")) return bytes<=48*1024;
+            return !strncasecmp(name+7,"menu",4) && bytes<=24*1024;
+        }
+        // Several bail impacts can fire in one QB update. Keep these short
+        // samples and footsteps in the same bounded ADPCM bank as wheels.
+        return bytes<=24*1024 && (leaf==name+7 || subfolder("bails",5) || subfolder("walking",7));
+    }
+    // Local map SFX such as rotating turrets, flags and fountains.
+    return leaf-name==3 && bytes<=128*1024;
+}
 std::shared_ptr<Sample> LoadEffect(const char* name) {
     controller(); if (!name || std::strlen(name)>100) return {};
     EffectStorageScope storage;
@@ -77,9 +111,14 @@ std::shared_ptr<Sample> LoadEffect(const char* name) {
             sample->rate=decoder.Rate();
         }
         DiskResourceSlice slice;
-        if (source_application_os_is_old_3ds() && FindDiskResourceSlice(path, slice))
-            sample->disk=std::move(slice);
-        else sample->encoded=std::move(raw);
+        if (source_application_os_is_old_3ds() && FindDiskResourceSlice(path, slice)) {
+            const int free=Mem::Manager::sHandle().TopDownHeap()->ParentRegion()->MemAvailable();
+            const bool extra_bank=EngineArenaCapacity()>32*1024*1024 && free>=8*1024*1024 &&
+                bytes_loaded+raw.capacity()<=4*1024*1024;
+            if (sample->ima_bytes && (extra_bank || KeepOldSkatingEffect(name,raw.capacity(),bytes_loaded,free)))
+                sample->encoded=std::move(raw);
+            else sample->disk=std::move(slice);
+        } else sample->encoded=std::move(raw);
     } else {
         // These PC loose SNDs are the original raw-nibble IMA stream, despite
         // stale PCM tags in their RIFF headers. Use the actual source decoder.
@@ -93,10 +132,32 @@ std::shared_ptr<Sample> LoadEffect(const char* name) {
 }
 void MixEffects(float* output,std::size_t frames) {
     const auto gain = Sfx::gSfxVolume * .01f;
-    const int count = source_application_os_is_old_3ds() ? OldEffectVoices : NUM_VOICES;
+    const bool old=source_application_os_is_old_3ds();
+    const int count = old ? OldEffectVoices : NUM_VOICES;
+    // Preserve all controller handles. Rank mono effects by peak channel
+    // gain once per device block. Music and dialogue use MixStreams.
+    constexpr int audible=4;
+    int selected[audible]={-1,-1,-1,-1};
+    float levels[audible]={};
+    unsigned mask=0;
+    if(old){
+        for(int i=0;i<count;++i){
+            const auto& v=voices[i];
+            if(!v.playing || v.paused)continue;
+            const float level=std::max(std::abs(v.left),std::abs(v.right))*std::abs(gain);
+            if(level<=levels[audible-1])continue;
+            int j=audible-1;
+            while(j && level>levels[j-1]){
+                levels[j]=levels[j-1]; selected[j]=selected[j-1]; --j;
+            }
+            levels[j]=level;selected[j]=i;
+        }
+        for(int i:selected)if(i>=0)mask|=1u<<i;
+    }
     for (int i=0;i<count;++i) {
         auto& voice=voices[i];
-        voice.Mix(output,frames,gain);
+        if(!old || (mask&(1u<<i)) || !voice.SkipEffect(frames))
+            voice.Mix(output,frames,gain);
         if (!voice.playing && voice.disk_bytes) {
             voice.stream.reset();
             voice.disk_bytes.reset();

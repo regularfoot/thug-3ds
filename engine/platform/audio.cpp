@@ -1,3 +1,4 @@
+#include <source_port/city_matrix.h>
 #include <limits>
 #include <type_traits>
 #include <cstring>
@@ -221,6 +222,44 @@ void Voice::Begin() {
     sample_at=block_at=block_frames=0; phase=0;
     playing=Next(a); if (!Next(b)) { b[0]=a[0]; b[1]=a[1]; ended=true; } else ended=false;
     prepared=playing;
+}
+// Advance an inaudible mono voice without mixing or decoding intervening
+// blocks. Keep both interpolation samples ready if the voice returns.
+bool Voice::SkipEffect(std::size_t frames) {
+    if (!playing || paused || !frames) return true;
+    if (!sample || file_slot>=0 || stream || !prepared) return false;
+    const bool ima=sample->ima_bytes!=0;
+    const auto length=ima?(sample->ima_bytes/36)*65:sample->mono.size();
+    if (!length || (ima && sample->disk && !disk_bytes)) return false;
+    const double position=phase+frames*(double(rate)*pitch/(100.0*source_audio_rate()));
+    const auto advance=std::size_t(position);
+    phase=position-advance;
+    if (!advance) return true;
+    // The cursor points past a and b. At EOF the final frame is duplicated.
+    const auto cursor=ima?(sample_at/36)*65-(block_frames-block_at):sample_at;
+    auto at=cursor+advance+(ended?1:0);
+    if(at<2) at+=length;
+    at-=2;
+    if (at>=length) {
+        if (!sample->looping) { playing=false; return true; }
+        at%=length;
+    }
+    if (ima) {
+        const auto& encoded=sample->disk?*disk_bytes:sample->encoded;
+        const auto offset=sample->ima_offset+(at/65)*36;
+        if(offset>encoded.size() || encoded.size()-offset<36 ||
+           !DecodeEffectBlock(encoded.data()+offset,block,true)) {
+            playing=false;
+            return true;
+        }
+        sample_at=(at/65+1)*36;
+        block_frames=65;
+        block_at=at%65;
+    } else sample_at=at;
+    playing=Next(a);
+    ended=!Next(b);
+    if(ended) { b[0]=a[0]; b[1]=a[1]; }
+    return true;
 }
 std::size_t Voice::Mix(float* output,std::size_t frames,float gain) {
     if (!playing || paused) return 0;

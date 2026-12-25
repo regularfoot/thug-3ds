@@ -82,7 +82,7 @@ def stage_kit(destination):
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store'))
 
 
-def build(engine, data, jobs=4):
+def build(engine, data, jobs=4, *, mini_cia=True):
     engine, data = engine_path(engine), data_path(data)
     if jobs < 1:
         raise ValueError('Jobs must be positive.')
@@ -120,16 +120,18 @@ def build(engine, data, jobs=4):
                     '-w', '/work']
             git_safe = ['-e', 'GIT_CONFIG_COUNT=1', '-e', 'GIT_CONFIG_KEY_0=safe.directory',
                         '-e', 'GIT_CONFIG_VALUE_0=/engine']
-            print('\nPreparing the engine and downloading the pinned FFmpeg sources.', flush=True)
+            print('\nPreparing the engine and downloading verified dependencies.', flush=True)
             command([*base, *git_safe, '--mount', mount(kit, '/kit', True),
                      '--mount', mount(engine, '/engine', True), IMAGE, 'sh', '-ec',
                      'cp -R /kit/. /work/ && python3 -u tools/prepare_engine.py /engine && '
-                     'python3 -u tools/media_codec.py fetch'])
+                     'python3 -u tools/media_codec.py fetch' +
+                     (' && python3 -u tools/mini_cia.py fetch' if mini_cia else '')])
             print('\nBuilding the game and preparing your PC assets. This can take a long time; '
                   'compiler checks may be quiet for several minutes.', flush=True)
             command([*base, '--network=none', '--mount', mount(data, '/retail', True),
                      IMAGE, 'sh', '-ec',
-                     f'python3 -u build.py arm -j {jobs} && python3 -u build.py host -j {jobs} && '
+                     f'python3 -u build.py arm -j {jobs} && python3 -u build.py host -j {jobs} && ' +
+                     ('python3 -u tools/mini_cia.py pack && ' if mini_cia else '') +
                      'python3 -u make_sd.py --data /retail'])
             output.mkdir(parents=True, exist_ok=False)
             command([*base, '--network=none', '--mount', mount(output, '/result'),
@@ -137,6 +139,9 @@ def build(engine, data, jobs=4):
             print('\nBuild ready:', output / '3ds', flush=True)
             print('Copy the game folder inside 3ds to the /3ds folder on your SD card.', flush=True)
             print('If that folder already exists on the SD card, back it up before copying.', flush=True)
+            if mini_cia:
+                print('Optional HOME Menu installer:', output / 'cias' / 'THUG.cia', flush=True)
+                print('Keep the game folder on the SD card even if you install the CIA.', flush=True)
             return output
         finally:
             if created:
@@ -148,11 +153,13 @@ def main(argv=None):
     parser.add_argument('--engine', type=Path, help='Authorized original-engine Git checkout')
     parser.add_argument('--data', type=Path, help='Original PC Game/Data or game installation folder')
     parser.add_argument('-j', '--jobs', type=int, default=4)
+    parser.add_argument('--3dsx-only', action='store_false', dest='mini_cia',
+                        help='Skip the optional CIA tools and HOME Menu package')
     args = parser.parse_args(argv)
     try:
         engine = args.engine or choose_folder('Select the authorized THUG engine source checkout')
         data = args.data or choose_folder('Select the installed THUG PC game or Game/Data folder')
-        build(engine, data, args.jobs)
+        build(engine, data, args.jobs, mini_cia=args.mini_cia)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print('\nBuild failed:', error, file=sys.stderr, flush=True)
         return 1

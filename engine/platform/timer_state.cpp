@@ -3,8 +3,30 @@
 #include <limits>
 
 namespace SourcePort {
+// A profiler timestamp is taken around every component update. Avoid two
+// software 64-bit divisions on ARM11. Multiply by floor(2^64 * units / hz)
+// using four widening 32-bit products, then correct the possible one-tick
+// underestimate. The remainder is below 2*hz, so its low word is exact.
+namespace {
+constexpr std::uint32_t arm11_hz=268111856;
+template<std::uint32_t units>
+std::uint64_t arm_clock(std::uint64_t ticks) {
+    constexpr std::uint64_t factor=(UINT64_MAX/arm11_hz)*units+
+        ((UINT64_MAX%arm11_hz+1)*units)/arm11_hz;
+    constexpr std::uint64_t lo=std::uint32_t(factor), hi=factor>>32;
+    const auto a=std::uint32_t(ticks), b=std::uint32_t(ticks>>32);
+    const auto mid=b*lo+((a*lo)>>32);
+    const auto q=b*hi+(mid>>32)+((a*hi+std::uint32_t(mid))>>32);
+    return q+(std::uint32_t(a*units-std::uint32_t(q)*arm11_hz)>=arm11_hz);
+}
+}
 std::uint64_t ScaleClockTicks(std::uint64_t ticks, std::uint64_t frequency, std::uint64_t units) {
     Dbg_Assert(frequency >= 1 && frequency <= 1000000000 && units >= 1 && units <= frequency);
+    if (frequency==arm11_hz) {
+        if (units==150000000) return arm_clock<150000000>(ticks);
+        if (units==1000000) return arm_clock<1000000>(ticks);
+        if (units==1000) return arm_clock<1000>(ticks);
+    }
     return (ticks / frequency) * units + ((ticks % frequency) * units) / frequency;
 }
 std::uint64_t ExtendVideoCounter(std::uint32_t current, std::uint32_t& previous, std::uint64_t& total) {

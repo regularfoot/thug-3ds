@@ -1,4 +1,5 @@
 #include <source_port/stereo.h>
+#include <source_port/city_matrix.h>
 #include <source_port/native_world.h>
 #include <source_port/native_occlusion.h>
 #include <source_port/native_lighting.h>
@@ -24,6 +25,7 @@ struct WorldPartitionEntry {
     Mth::CBBox bounds;
     Mth::Vector center;
     std::size_t source_order;
+    bool range_limited;
 };
 // Registry indices are stable until the partition is rebuilt. One bit per
 // object gives both eyes the canonical source order, including moving actors.
@@ -105,9 +107,20 @@ bool pass_match(const SourcePort::MaterialAsset& m,uint32 name,int pass,unsigned
         else{if(!flags||!(flags&(1u<<pass)))return false;for(int p=0;p<pass;++p)if(!(flags&(1u<<p)))--adjusted;}}
     return adjusted<m.passes.size();
 }
+void facing_axes(const SourcePort::WorldView& view,bool axial,const Mth::Vector& world_up,
+                 Mth::Vector& right,Mth::Vector& facing_up,Mth::Vector& facing_at){
+    auto at=view.axes[Z];at[3]=0;at.Normalize();
+    right=Mth::CrossProduct(at,axial?world_up:Mth::Vector(0,1,0,0));
+    // The SDK's zero-vector normalization collapses a directly vertical view.
+    // Use the real camera's other axis for this singular orientation.
+    if(right.LengthSqr()<1e-12f)right=-view.axes[X];right[3]=0;right.Normalize();
+    facing_up=axial?world_up:Mth::CrossProduct(right,at).Normalize();
+    facing_at=axial?Mth::CrossProduct(facing_up,right).Normalize():at;
+}
 void face_billboard(const SourcePort::SectorAsset& source,const std::vector<uint16>& triangles,
                     const SourcePort::WorldView& view,const Mth::Matrix& root,
-                    std::vector<Mth::Vector>& positions,std::vector<Mth::Vector>& normals){
+                    std::vector<Mth::Vector>& positions,std::vector<Mth::Vector>& normals,
+                    SourcePort::BillboardQuad* quad){
     if(!(source.flags&0x00800000))return;
     Dbg_Assert((source.billboard_type==1||source.billboard_type==2)&&triangles.size()>=3);
     // XBX stores the pivot in the opposite Z convention to the position
@@ -127,16 +140,17 @@ void face_billboard(const SourcePort::SectorAsset& source,const std::vector<uint
     auto v=Mth::CrossProduct(u,normal);v.Normalize();
     const auto pivot=transformed(local_pivot,root);
     auto world_up=transformed(up,root);world_up[3]=0;world_up.Normalize();
-    auto at=view.axes[Z];at[3]=0;at.Normalize();
-    auto right=Mth::CrossProduct(at,axial?world_up:Mth::Vector(0,1,0,0));
-    // The SDK's zero-vector normalization collapses a directly vertical view.
-    // Use the real camera's other axis for this singular orientation.
-    if(right.LengthSqr()<1e-12f)right=-view.axes[X];right[3]=0;right.Normalize();
-    auto facing_up=axial?world_up:Mth::CrossProduct(right,at).Normalize();
-    auto facing_at=axial?Mth::CrossProduct(facing_up,right).Normalize():at;
+    Mth::Vector right,facing_up,facing_at;
+    facing_axes(view,axial,world_up,right,facing_up,facing_at);
     float sx=root[X].Length(),sy=root[Y].Length(),sz=root[Z].Length();
+    if(quad){
+        Dbg_Assert(positions.size()==4);
+        quad->pivot=pivot;
+        quad->up=world_up;
+    }
     for(std::size_t i=0;i<positions.size();++i){
         auto delta=positions[i]-local_pivot;
+        if(quad)quad->offsets[i]=Mth::Vector(Mth::DotProduct(delta,u)*sx,Mth::DotProduct(delta,v)*sy,Mth::DotProduct(delta,normal)*sz,0);
         positions[i]=pivot+right*(Mth::DotProduct(delta,u)*sx)+facing_up*(Mth::DotProduct(delta,v)*sy)+facing_at*(Mth::DotProduct(delta,normal)*sz);
         positions[i][3]=1;normals[i]=facing_at;
     }
@@ -278,7 +292,7 @@ static std::size_t BuildWorldPartitionCell(std::size_t first,std::size_t last){
     partition_cells.push_back({bounds.GetMin()+half,half,first,last});
     if(last-first<=8){
         partition_cells[node].range_limited=std::all_of(partition_entries.begin()+first,partition_entries.begin()+last,
-            [](const auto& entry){return entry.geom->CanLimitWorldRange();});
+            [](const auto& entry){return entry.range_limited;});
         return node;
     }
 
@@ -303,7 +317,7 @@ static bool PrepareWorldPartition(){
         if(!geom->InStaticWorldPartition()){ordinary_bits[i/32]|=uint32(1)<<(i%32);continue;}
         Mth::CBBox bounds;
         Dbg_Assert(geom->StaticWorldBounds(bounds));
-        partition_entries.push_back({geom,bounds,(bounds.GetMin()+bounds.GetMax())*.5f,i});
+        partition_entries.push_back({geom,bounds,(bounds.GetMin()+bounds.GetMax())*.5f,i,geom->CanLimitWorldRange()});
     }
     if(partition_entries.size()>=64)BuildWorldPartitionCell(0,partition_entries.size());
     partition_dirty=false;
@@ -327,6 +341,7 @@ static bool ClassifyWorldBox(const WorldView& view,const Mth::Vector& center,con
     }
     return true;
 }
+static bool TinyDistantMesh(const WorldView&,const Mth::Vector&,const Mth::Vector&);
 static void MarkVisibleWorldCells(const WorldView& view,std::size_t node,unsigned planes,unsigned occluders=~0u){
     const auto& cell=partition_cells[node];
     if(view.static_world_radius>0 && cell.range_limited){
@@ -352,11 +367,33 @@ static void MarkVisibleWorldCells(const WorldView& view,std::size_t node,unsigne
     }
     for(auto i=cell.first;i<cell.last;++i){
         const auto& entry=partition_entries[i];
+        // Mixed cells can include one very long ramp. Reject their distant
+        // stationary members before fetching the geom and testing its meshes.
+        // CanLimitWorldRange excludes transforms and arena landmarks.
+        if(view.old_player_lod && view.static_world_radius>0 && entry.range_limited){
+            const auto& low=entry.bounds.GetMin();
+            const auto& high=entry.bounds.GetMax();
+            const float dx=std::max({0.f,low[X]-view.position[X],view.position[X]-high[X]});
+            const float dz=std::max({0.f,low[Z]-view.position[Z],view.position[Z]-high[Z]});
+            const float radius=view.static_world_radius+std::abs(view.stereo_eye_shift);
+            if(dx*dx+dz*dz>radius*radius)continue;
+        }
         unsigned entry_planes=planes,entry_occluders=occluders;
+        const auto half=(entry.bounds.GetMax()-entry.bounds.GetMin())*.5f;
         if(view.refine_static_leaves && (entry_planes || (test_occlusion&&entry_occluders))){
-            const auto half=(entry.bounds.GetMax()-entry.bounds.GetMin())*.5f;
             if(entry_planes && !ClassifyWorldBox(view,entry.center,half,entry_planes))continue;
             if(view.prune_occluders && test_occlusion && entry_occluders && view.occlusion->ClassifyCell(entry.center,half,entry_occluders))continue;
+        }
+        if(view.ReducedScenery() && entry.range_limited){
+            // A whole prop disappears together. Do this before visiting its
+            // individual mesh caches. Preserve towers, roofs, floors and walls.
+            const float wide=std::max(half[X],half[Z]);
+            if(wide<300.f && half[Y]<210.f && half[Y]<2.f*wide &&
+               std::min({half[X],half[Y],half[Z]})>std::max(4.f,.12f*wide) &&
+               TinyDistantMesh(view,entry.center,half)){
+                if(view.detail_stats)++view.detail_stats->distant_prop_sectors;
+                continue;
+            }
         }
         entry.geom->MarkPartitionVisible(partition_stamp,entry_planes,entry_occluders);
         if(view.direct_partition_gather)visible_bits[entry.source_order/32]|=uint32(1)<<(entry.source_order%32);
@@ -377,6 +414,22 @@ static bool OutsideStaticPropRadius(const WorldView& view,const Mth::Vector& cen
 static bool TinyDistantMesh(const WorldView& view,const Mth::Vector& center,const Mth::Vector& half_size){
     if (view.static_detail_pixels <= 0) return false;
     const float radius=half_size[X]+half_size[Y]+half_size[Z];
+    if(view.ReducedScenery()){
+        // Bound both screen extents by the enclosing sphere in each eye.
+        // Compare squared sizes, avoiding normalization or a projection matrix.
+        const auto delta=center-view.position;
+        const float depth=-Mth::DotProduct(delta,view.axes[Z]);
+        if(depth<1150.f)return false;
+        const float r2=half_size.LengthSqr();
+        const float near=depth-radius;
+        if(near<1150.f)return false;
+        const float horizontal=near*view.static_detail_horizontal,vertical=near*view.static_detail_vertical;
+        if(r2>std::min(horizontal*horizontal,vertical*vertical))return false;
+        const float x=std::abs(Mth::DotProduct(delta,view.axes[X]))+view.frustum_eye_pad;
+        const float y=Mth::DotProduct(delta,view.axes[Y]);
+        const float d2=depth*depth;
+        return r2*(d2+x*x)<=horizontal*horizontal*d2 && r2*(d2+y*y)<=vertical*vertical*d2;
+    }
     // Most meshes cannot meet the pixel limit even at the far plane. Avoid
     // transforming their centers again after the frustum test.
     const float horizontal_limit=view.static_detail_horizontal;
@@ -448,10 +501,21 @@ bool GatherNativeWorld(const WorldView& view,uint32 time,std::vector<WorldBatch>
     const auto gather_started=view.detail_stats?source_clock_now():0;
     ++world_gather_stamp;
     auto& memory=Mem::Manager::sHandle();
-    if (view.reclaim_cold_topology && memory.BottomUpHeap()->ParentRegion()->MemAvailable()<2*1024*1024) {
+    // Leave a gap between stopping new cache entries and evicting old
+    // topology. Clearing the latter also invalidates GPU run identities.
+    const int low_water=view.old_player_lod?1152*1024:2*1024*1024;
+    if (view.reclaim_cold_topology && memory.BottomUpHeap()->ParentRegion()->MemAvailable()<low_water) {
         for (auto* geom:geoms) geom->ReleaseColdRenderTopology(world_gather_stamp);
     }
     auto prepared=view;
+    std::size_t native_budget=0;
+    if(view.old_player_lod && view.mesh_retention){
+        // The allowance is valid for one gather only. Scene transitions
+        // and both cameras must account for the current malloc usage.
+        if((world_gather_stamp&7)==0 || view.mesh_retention->Meshes()==0)
+            native_budget=OldNativeCacheSpace();
+        prepared.native_topology_budget=&native_budget;
+    }
     std::optional<WorldTextureLookup> texture_lookup;
     if(view.performance){
         texture_lookup.emplace();
@@ -462,6 +526,8 @@ bool GatherNativeWorld(const WorldView& view,uint32 time,std::vector<WorldBatch>
     const bool use_partition=view.performance&&view.cull_static_meshes&&view.partition_static&&PrepareWorldPartition();
     if(use_partition){
         ++partition_stamp;
+        if(CITY_TEST(CITY_CELLS)&&view.city_stereo_fast&&!view.old_player_lod)
+            prepared.city_cell_stamp=partition_stamp;
         NativeHeapScope storage;
         if(view.direct_partition_gather)visible_bits=ordinary_bits;
         MarkVisibleWorldCells(prepared,0,0x3f);
@@ -544,9 +610,22 @@ void SetWorldMaterialState(WorldDrawState& state,const MaterialAsset& material,u
 }
 namespace Nx {
 CNativeGeom::CNativeGeom(){controller();transform_.Ident();scale_.Set(1,1,1,1);sphere_.Set(0,0,0,0);model_cull_sphere_.Set(0,0,0,0);color_=Image::RGBA(128,128,128,128);SourcePort::RootHeapScope registry;geoms.push_back(this);partition_dirty=true;}
-CNativeGeom::~CNativeGeom(){controller();LeaveStaticWorldPartition();auto at=std::find(geoms.begin(),geoms.end(),this);Dbg_Assert(at!=geoms.end());geoms.erase(at);partition_dirty=true;if(mp_orig_render_colors)Mem::Free(mp_orig_render_colors);mp_orig_render_colors=nullptr;}
+CNativeGeom::~CNativeGeom(){
+    controller();LeaveStaticWorldPartition();auto at=std::find(geoms.begin(),geoms.end(),this);Dbg_Assert(at!=geoms.end());geoms.erase(at);partition_dirty=true;if(mp_orig_render_colors)Mem::Free(mp_orig_render_colors);mp_orig_render_colors=nullptr;}
+void CNativeGeom::invalidate_render_cache(bool attributes,const char* caller){
+    (void)caller;
+    if(!attributes && !model_){
+        transform_stamp_=world_gather_stamp;
+        transformed_since_load_=true;
+    }
+    city_plan_.reset();
+    ++render_revision_;
+    if(attributes)++attributes_revision_;
+    render_owner_.reset();
+}
 void CNativeGeom::SetStaticWorldMaterials(std::shared_ptr<const SourcePort::StaticWorldMaterials> materials){
     if(partitioned_ && bool(static_materials_)!=bool(materials))partition_dirty=true;
+    city_plan_.reset();
     static_materials_=std::move(materials);
     city_prop_extent_=-1;
 }
@@ -572,6 +651,7 @@ void CNativeGeom::EnableStaticWorldPartition(){
 }
 void CNativeGeom::LeaveStaticWorldPartition(){
     if(!partitioned_)return;
+    city_plan_.reset();
     partitioned_=false;
     partition_dirty=true;
 }
@@ -693,7 +773,7 @@ bool CNativeGeom::plat_set_uv_wibble_offsets(uint32 name,int pass,float u,float 
 bool CNativeGeom::plat_set_uv_matrix(uint32 name,int pass,const Mth::Matrix& matrix){for(unsigned r=0;r<4;++r)Dbg_Assert(finite(matrix[r]));bool changed=false;
     if(asset_)for(const auto& m:asset_->materials){unsigned p;if(pass_match(m,name,pass,p)){auto& o=overrides_[{m.checksum,p}];if(!o.uv_set||std::memcmp(&o.uv,&matrix,sizeof(matrix)))invalidate_render_cache();o.uv=matrix;o.uv_set=true;changed=true;}}return changed;}
 bool CNativeGeom::plat_allocate_uv_matrix_params(uint32 name,int pass){uint32 key;unsigned p;if(!material_pass(name,pass,key,p))return false;overrides_.try_emplace({key,p});return true;}
-std::vector<CNativeGeom::RenderMeshCache>& CNativeGeom::render_sector(std::size_t slot)const{
+std::vector<CNativeGeom::RenderMeshCache>& CNativeGeom::render_sector(std::size_t slot,std::size_t* native_budget)const{
     if(render_meshes_.empty()){
         SourcePort::RootHeapScope storage;
         render_meshes_.resize(sectors_.size());
@@ -701,7 +781,13 @@ std::vector<CNativeGeom::RenderMeshCache>& CNativeGeom::render_sector(std::size_
     auto& meshes=render_meshes_[slot];
     if(meshes.empty()){
         SourcePort::RootHeapScope storage;
-        meshes.resize(asset_->sectors[sectors_[slot]].meshes.size());
+        const auto size=asset_->sectors[sectors_[slot]].meshes.size();
+        const auto cost=size*sizeof(RenderMeshCache)+32;
+        if(static_materials_ && native_budget && cost<=*native_budget){
+            SourcePort::NativeHeapScope native;
+            meshes.resize(size);
+            *native_budget-=cost;
+        }else meshes.resize(size);
     }
     return meshes;
 }
@@ -742,9 +828,9 @@ const CNativeGeom::RenderMeshCache& CNativeGeom::render_mesh(RenderMeshCache& ca
         cache.overlay_passes|=1u<<2;
     cache.base_pass=passes.diffuse;cache.blend_pass=passes.opacity;
     cache.indices=std::make_shared<const std::vector<uint16>>(std::move(cache.topology.triangles));
-    cache.mask=hide_mask_;cache.lod=lod;cache.valid=true;cache.facing_ready=false;cache.attributes_revision=cache.bounds_revision=0;cache.retained.reset();
+    cache.mask=hide_mask_;cache.lod=lod;cache.valid=true;cache.facing_ready=false;cache.static_checks=0;cache.attributes_revision=cache.bounds_revision=0;cache.retained.reset();
     cache.skin.reset();
-    cache.unsupported_palette=0;cache.ped_pose.reset();
+    cache.unsupported_palette=0;cache.ped_pose.reset();cache.quad.reset();
     return cache;
 }
 CNativeGeom::SkinMesh::~SkinMesh(){if(gpu)Dbg_Assert(source_graphics_mesh_delete(gpu)==0);}
@@ -806,6 +892,179 @@ float CNativeGeom::city_prop_extent()const{
     const float thickness=std::max(6.f,.18f*extent);
     return (high-low)*(high-low)>normal_sq*thickness*thickness?extent:0.f;
 }
+// Produce the same draw streams as Gather, once, while the level owns its
+// dictionary. Only take complete, single-LOD source sectors. Animated,
+// scripted and multi-pass geometry must retain the ordinary per-frame path.
+std::size_t CNativeGeom::PrepareCityGeometry(std::size_t& bytes){
+    if(!partitioned_||!static_materials_||!asset_||sectors_.size()!=1||model_||sky_||
+       m_cloned!=vORIGINAL||custom_wibble_||explicit_uv_||hide_mask_||!overrides_.empty()||
+       !render_colors_.empty()||!edited_.empty()||!render_meshes_.empty()||city_plan_)return 0;
+    const auto& sector=asset_->sectors[sectors_[0]];
+    if(sector.scenery_effect||sector.meshes.empty())return 0;
+    std::size_t estimate=128;
+    for(const auto& mesh:sector.meshes){
+        if(mesh.lods.size()!=1||mesh.lods[0].size()<3||!mesh.distant_triangles.empty())return 0;
+        const auto index=static_materials_->MaterialIndex(mesh.material);
+        if(index>=asset_->materials.size())return 0;
+        const auto& material=asset_->materials[index];
+        const auto base=SourcePort::FindWorldBasePasses(material);
+        if(base.diffuse>=material.passes.size()||!material.color_wibble.empty()||material.grass)return 0;
+        const auto& pass=material.passes[base.diffuse];
+        if(pass.flags&(1|2|8|(1<<11)) || (pass.texture&&(!dictionary_||!dictionary_->GetTexture(pass.texture))))return 0;
+        estimate+=sizeof(PreparedDraw)+sizeof(SourcePort::StaticWorldMesh)+128+
+            mesh.lods[0].size()*(sizeof(SourceRenderVertex)+3*sizeof(uint16));
+        if(estimate>bytes)return 0;
+    }
+    SourcePort::RootHeapScope storage;
+    if(const auto* spans=static_materials_->PackedSector(sectors_[0])){
+        auto plan=std::make_unique<CityPlan>();
+        plan->generation=SourcePort::WorldTextureGeneration();
+        plan->revision=render_revision_;
+        plan->packed=spans;
+        if(!render_owner_)render_owner_=std::make_shared<const uint8>(0);
+        plan->draws.reserve(sector.meshes.size());
+        for(size_t i=0;i<sector.meshes.size();++i){
+            const auto& p=spans[i].part;
+            const auto& mat=asset_->materials[p.material];
+            auto mesh=std::make_shared<SourcePort::StaticWorldMesh>();
+            const auto passes=SourcePort::FindWorldBasePasses(mat);
+            SourcePort::SetWorldMaterialState(*mesh,mat,passes.diffuse,passes.diffuse,passes.opacity,
+                                             false,true,sector.meshes[i].flags&2);
+            mesh->texture_checksum=mat.passes[passes.diffuse].texture;
+            mesh->texture=dynamic_cast<CNativeTexture*>(dictionary_->GetTexture(mesh->texture_checksum));
+            if(!mesh->texture)return 0;
+            mesh->serial=++static_mesh_serial;
+            mesh->owner=render_owner_;
+            // The page coordinates are final, Bind only selects the sampler.
+            if(p.flags&32)mesh->atlas_origin=0;
+            mesh->box_center.Set(p.center[0],p.center[1],p.center[2],1);
+            mesh->box_half_size.Set(p.half[0],p.half[1],p.half[2],0);
+            auto& draw=plan->draws.emplace_back();
+            draw.sampler=mesh->texture;
+            draw.mesh=std::move(mesh);
+            draw.triangles=p.elements/3;
+            draw.material=p.material;
+            draw.flags=p.flags&15;
+            draw.facing.normal.Set(p.normal[0],p.normal[1],p.normal[2],0);
+            draw.facing.offset=p.offset;draw.facing.normal_error=p.error;
+        }
+        city_prop_extent_=city_prop_extent();
+        city_plan_=std::move(plan);
+        bytes-=estimate;
+        return sector.meshes.size();
+    }
+    SourcePort::WorldView bake;
+    bake.axes.Ident();bake.position.Set(0,0,0,1);
+    bake.performance=bake.city_stereo_fast=bake.small_props_only=bake.backface_static=true;
+    bake.preparing_city=true;
+    SourcePort::PrepareWorldFrustum(bake);
+    std::vector<SourcePort::WorldBatch> batches;
+    batches.reserve(sector.meshes.size());
+    Gather(bake,0,batches);
+    if(batches.size()!=sector.meshes.size()||render_meshes_.size()!=1||!render_transform_identity_)return 0;
+    const auto& cache=render_meshes_[0];
+    for(std::size_t i=0;i<batches.size();++i){
+        if(!batches[i].retained||!cache[i].static_checks||cache[i].retained.lock()!=batches[i].retained)return 0;
+    }
+    auto plan=std::make_unique<CityPlan>();
+    plan->draws.reserve(batches.size());
+    plan->generation=SourcePort::WorldTextureGeneration();
+    plan->revision=render_revision_;
+    for(std::size_t i=0;i<batches.size();++i){
+        const auto& hot=cache[i];
+        auto& item=plan->draws.emplace_back();
+        item.mesh=std::move(batches[i].retained);
+        item.sampler=item.mesh->texture;
+        item.triangles=hot.indices->size()/3;
+        item.material=hot.material;
+        item.flags=hot.static_checks;
+        if(item.flags&RenderMeshCache::CheckFacing)item.facing=hot.facing;
+        if(item.facing.normal_error<0)item.flags&=~RenderMeshCache::CheckFacing;
+        const auto& h=item.mesh->box_half_size;
+        if(h[Y]>56.f||std::max(h[X],h[Z])>92.f)item.flags&=~RenderMeshCache::CheckRange;
+    }
+    city_prop_extent_=city_prop_extent();
+    const auto count=plan->draws.size();
+    city_plan_=std::move(plan);
+    bytes-=estimate;
+    // Keep only the immutable vertices/indices and culling data. A later
+    // edit or a snapshot can rebuild the usual editable topology from asset_.
+    decltype(render_meshes_)().swap(render_meshes_);
+    return count;
+}
+
+void CNativeGeom::GatherPreparedCity(const SourcePort::WorldView& view,unsigned planes,
+                                     std::vector<SourcePort::WorldBatch>& out)const{
+    const auto distance=(world_sphere_-view.position).LengthSqr();
+    // A changed dictionary invalidates borrowed samplers, including those
+    // of meshes outside the frustum. Refresh once per generation.
+    const auto generation=SourcePort::WorldTextureGeneration();
+    if(city_plan_->generation!=generation){
+        for(auto& draw:city_plan_->draws){
+            if(!draw.mesh->texture_checksum)continue;
+            draw.sampler=SourcePort::world_texture(view,*dictionary_,draw.mesh->texture_checksum);
+            Dbg_Assert(draw.sampler);
+        }
+        city_plan_->generation=generation;
+    }
+    const auto start=out.size();
+    for(const auto& draw:city_plan_->draws){
+        const auto& mesh=*draw.mesh;
+        const auto& mid=mesh.box_center;
+        const auto& half=mesh.box_half_size;
+        auto mask=planes;
+        if(CITY_TEST(CITY_CELLS)&&mask&&view.city_cell_stamp&&city_plan_->packed){
+            const auto* cell=city_plan_->packed[&draw-city_plan_->draws.data()].cell;
+            if(cell){
+                if(cell->view_stamp!=view.city_cell_stamp){
+                    cell->view_stamp=view.city_cell_stamp;
+                    // Inherited masks differ between sectors. Always classify
+                    // the shared bounds against all six stereo planes.
+                    cell->planes=0x3f;
+                    cell->visible=SourcePort::ClassifyWorldBox(view,cell->center,cell->half,cell->planes);
+                }
+                if(!cell->visible){
+                    continue;
+                }
+                mask&=cell->planes;
+            }
+        }
+        if(mask&&!SourcePort::BoxInFrustum(view,mid,half,mask))continue;
+        if((draw.flags&RenderMeshCache::CheckRange)&&view.static_prop_radius>0&&
+           SourcePort::OutsideStaticPropRadius(view,mid,half)){
+            if(view.detail_stats){++view.detail_stats->range_meshes;view.detail_stats->range_triangles+=draw.triangles;}
+            continue;
+        }
+        if((draw.flags&RenderMeshCache::CheckSize)&&SourcePort::TinyDistantMesh(view,mid,half)){
+            if(view.detail_stats){++view.detail_stats->meshes;view.detail_stats->triangles+=draw.triangles;}
+            continue;
+        }
+        if(view.occluder_mask&&view.occlusion&&view.occlusion->HidesMesh(mid,half,draw.triangles,view.occluder_mask))continue;
+        if((draw.flags&RenderMeshCache::CheckFacing)&&SourcePort::FacesAwayFromBothEyes(draw.facing,view,mid,half)){
+            if(view.detail_stats){++view.detail_stats->backface_meshes;view.detail_stats->backface_triangles+=draw.triangles;}
+            continue;
+        }
+        const auto group=out.size();
+        auto& b=out.emplace_back();
+        static_cast<SourcePort::WorldDrawState&>(b)=mesh;
+        b.texture=draw.sampler;
+        b.indices=mesh.indices;b.retained=draw.mesh;
+        b.distance=distance;b.group=group;
+        if(view.group_static_materials&&b.opaque)static_materials_->Bind(b,draw.material);
+        if(city_plan_->packed){
+            b.baked=city_plan_->packed+(&draw-city_plan_->draws.data());
+            if(bool(b.baked->part.flags&32)!=(b.atlas_shift!=SourcePort::StaticAtlas::Invalid)){
+                // A sampler replacement may invalidate pretransformed UVs.
+                // Rebuild this sector from the untouched editable geometry.
+                out.resize(start);
+                GatherLive(view,0,out,false,false,false,planes);
+                return;
+            }
+        }
+        if(view.detail_stats)++view.detail_stats->retained_hits;
+    }
+}
+
 void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vector<SourcePort::WorldBatch>& out,bool snapshot,bool raw_colors,bool projection_receiver,unsigned frustum_mask)const{
     const auto& bones_=BoneMatrices();
     if(dictionary_only_||!asset_||(!snapshot&&(!active_||view.viewport>=32||!(visibility_&(1u<<view.viewport)))))return;
@@ -824,7 +1083,7 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
     const auto& model_matrix=render_transform_;
     const auto& center=world_sphere_;
     const bool local_player=!snapshot&&view.local_model&&model_==view.local_model;
-    if(!local_player&&!snapshot&&!sky_&&!billboard_&&(bones_.empty()||model_cull_valid_)){
+    if(!view.preparing_city&&!local_player&&!snapshot&&!sky_&&!billboard_&&(bones_.empty()||model_cull_valid_)){
         auto bound=center;if(!bones_.empty()){
             bound=transformed(Mth::Vector(model_cull_sphere_[0],model_cull_sphere_[1],model_cull_sphere_[2],1),model_matrix);
             // Keep original per-mesh distance/transparent order separate.
@@ -844,6 +1103,20 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
         }else if(!SourcePort::SphereVisible(view,bound))return;
     }
     const bool performance=view.performance&&!snapshot;
+    // A rotating billboard can extend past its authored AABB. A sphere
+    // about its actual pivot bounds every rotation. Test that before
+    // allocating pose arrays or expanding vertices, and keep the exact
+    // post-pose test for quads intersecting a frustum plane.
+    const bool fast_ny=view.city_stereo_fast && !view.local_arrays && !view.old_player_lod;
+    if(performance && (view.old_player_lod||fast_ny) && billboard_ && view.cull_static_meshes &&
+       !model_ && !sky_ && !projection_receiver && !raw_colors && bones_.empty() &&
+       sphere_from_bounds_ && render_transform_identity_ && sectors_.size()==1){
+        const auto& b=asset_->sectors[sectors_[0]].billboard;
+        Mth::Vector pivot(b[3],b[4],-b[5],1);
+        const float radius=sphere_[3]+(pivot-sphere_).Length()+.125f;
+        pivot[3]=radius;
+        if(!SourcePort::SphereInFrustum(view,pivot))return;
+    }
     // Reject distant level sectors before expanding their triangle strips or
     // uploading textures. Test their nearest edge so long ramps remain visible.
     if (performance && view.static_world_radius > 0 && static_materials_ && !sky_ &&
@@ -885,10 +1158,61 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
         SourcePort::PrepareWorldFrustum(*prepared);
         bounds_view=&*prepared;
     }
+    if(city_plan_ && performance && view.city_stereo_fast && !view.old_player_lod &&
+       view.retain_static && view.small_props_only && view.backface_static && view.cull_static_meshes &&
+       !view.prepare_source_strips && !raw_colors && !projection_receiver && !model_ &&
+       (!city_plan_->packed||view.group_static_materials) &&
+       bounds_view->frustum_positive_winding && city_plan_->revision==render_revision_){
+        GatherPreparedCity(*bounds_view,frustum_mask,out);
+        return;
+    }
+    GatherLive(*bounds_view,time,out,snapshot,raw_colors,projection_receiver,frustum_mask);
+}
+
+// Keep the large stack frame for animation, lighting and topology conversion
+// off the path for prepared sectors and sectors rejected by the camera.
+void CNativeGeom::GatherLive(const SourcePort::WorldView& view,uint32 time,std::vector<SourcePort::WorldBatch>& out,bool snapshot,bool raw_colors,bool projection_receiver,unsigned frustum_mask)const{
+    const auto& bones_=BoneMatrices();
+    const auto& model_matrix=render_transform_;
+    const auto& center=world_sphere_;
+    const bool local_player=!snapshot&&view.local_model&&model_==view.local_model;
+    const bool performance=view.performance&&!snapshot;
+    const auto* bounds_view=&view;
+    const bool fast_ny=view.city_stereo_fast && !view.local_arrays && !view.old_player_lod;
     std::optional<SourcePort::LightingFrame> lighting;
     if(!performance)lighting.emplace(SourcePort::NativeLighting(lights_,transform_[3],model_!=nullptr));
     std::shared_ptr<const SourcePort::LightingFrame> shard_lights;
     const float distance_squared=(center-view.position).LengthSqr();
+    // Give scripted stops time to settle before admitting their poses
+    // to the static GPU cache. Unsigned subtraction tolerates stamp wrap.
+    const bool transient_transform=transformed_since_load_ &&
+        uint32(world_gather_stamp-transform_stamp_)<=90;
+    auto emit_retained=[&](const RenderMeshCache* cache,std::shared_ptr<const SourcePort::StaticWorldMesh> saved){
+        if(view.detail_stats)++view.detail_stats->retained_hits;
+        const auto group=out.size();
+        auto prepare_batch=[&](SourcePort::WorldBatch& batch){
+            static_cast<SourcePort::WorldDrawState&>(batch)=*saved;
+            // A material survives a dictionary edit independently of its sampler.
+            batch.texture=nullptr;
+            const auto texture=saved->texture_checksum;
+            if(texture && !saved->texture && view.detail_stats)++view.detail_stats->flat_meshes;
+            if(texture && saved->texture){
+                Dbg_Assert(dictionary_);
+                batch.texture=SourcePort::world_texture(view,*dictionary_,texture);
+                Dbg_Assert(batch.texture);
+            }
+            batch.transient_transform=transient_transform;
+            batch.indices=saved->indices;batch.retained=std::move(saved);
+            batch.distance=distance_squared;batch.group=group;
+            if(view.group_static_materials&&static_materials_&&batch.opaque)static_materials_->Bind(batch,cache->material);
+        };
+        if(view.refine_static_leaves)prepare_batch(out.emplace_back());
+        else{
+            SourcePort::WorldBatch batch;
+            prepare_batch(batch);
+            out.push_back(std::move(batch));
+        }
+    };
     bool far_ped=false;
     if(view.distant_ped_poses&&performance&&view.local_model&&model_&&!local_player&&asset_->pedestrian_skin&&!bones_.empty()&&!projection_receiver&&!raw_colors){
         // Modular pedestrian outfits do not all get an explicit model sphere.
@@ -913,7 +1237,7 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
         const bool use_authored_positions=view.direct_static_positions&&cull_mesh&&static_materials_&&
             render_transform_identity_&&!model_&&!raw_colors&&source==&original;
         const bool limit_props=original_scenery&&view.static_prop_radius>0&&(view.small_props_only||asset_->sectors.size()>=1100);
-        auto* meshes=performance&&!source->meshes.empty()?render_sector(slot).data():nullptr;
+        auto* meshes=performance&&!source->meshes.empty()?render_sector(slot,view.native_topology_budget).data():nullptr;
         SourcePort::SharedSkinPositions* reuse=nullptr;
         if(meshes && view.reuse_pose_vertices && local_player && source==&original && (source->flags&16) && !bones_.empty()){
             auto& cache=meshes[0].shared_positions;
@@ -923,7 +1247,39 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
             }
             if(cache->Active()){reuse=cache.get();reuse->Begin();}
         }
-        for(std::size_t mi=0;mi<source->meshes.size();++mi){const auto& mesh=source->meshes[mi];std::vector<uint16> original_triangles;
+        // Avoid walking the source material, passes and LOD vectors for
+        // every static mesh on every turn. No visibility decision is cached.
+        const bool fast_sector=fast_ny && original_scenery && view.retain_static &&
+            view.small_props_only && view.backface_static && bounds_view->frustum_positive_winding &&
+            !custom_wibble_ && !explicit_uv_ && !hide_mask_ && !diffuse && overrides_.empty();
+        for(std::size_t mi=0;mi<source->meshes.size();++mi){
+            if(fast_sector){
+                const auto& hot=meshes[mi];
+                const auto flags=hot.static_checks;
+                if(flags && hot.revision==render_revision_ && hot.bounds_revision==render_revision_ && !hot.mask){
+                    const auto& mid=hot.box_center;
+                    const auto& half=hot.box_half_size;
+                    if(frustum_mask && !SourcePort::BoxInFrustum(*bounds_view,mid,half,frustum_mask))continue;
+                    if((flags&RenderMeshCache::CheckRange) && limit_props && SourcePort::OutsideStaticPropRadius(view,mid,half)){
+                        if(view.detail_stats){++view.detail_stats->range_meshes;view.detail_stats->range_triangles+=hot.indices->size()/3;}
+                        continue;
+                    }
+                    if((flags&RenderMeshCache::CheckSize) && SourcePort::TinyDistantMesh(*bounds_view,mid,half)){
+                        if(view.detail_stats){++view.detail_stats->meshes;view.detail_stats->triangles+=hot.indices->size()/3;}
+                        continue;
+                    }
+                    if(view.occluder_mask && view.occlusion && view.occlusion->HidesMesh(mid,half,hot.indices->size()/3,view.occluder_mask))continue;
+                    if((flags&RenderMeshCache::CheckFacing) && SourcePort::FacesAwayFromBothEyes(hot.facing,*bounds_view,mid,half)){
+                        if(view.detail_stats){++view.detail_stats->backface_meshes;view.detail_stats->backface_triangles+=hot.indices->size()/3;}
+                        continue;
+                    }
+                    if(auto mesh=hot.retained.lock()){
+                        emit_retained(&hot,std::move(mesh));
+                        continue;
+                    }
+                }
+            }
+            const auto& mesh=source->meshes[mi];std::vector<uint16> original_triangles;
             const RenderMeshCache* cache=nullptr;const SourcePort::MaterialAsset* material=nullptr;
             if(performance){unsigned lod=!local_player&&distance_squared>1500.f*1500.f?mesh.lods.size()-1:0;cache=&render_mesh(meshes[mi],s,mi,lod);material=&asset_->materials[cache->material];}
             else{Dbg_Assert(SourcePort::MeshTriangles(*asset_,s,mi,0,&cas_,hide_mask_,original_triangles));
@@ -941,6 +1297,7 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
             // mesh against bounds derived from its referenced LOD vertices,
             // before posing/expanding them. Never apply bind-pose bounds to a
             // skeleton, billboard, snapshot or Shatter/projection source.
+            uint8 static_checks=0;
             if(cull_mesh){
                 if(cache->bounds_revision!=render_revision_){
                     auto first=cache->topology.vertices.front();
@@ -962,7 +1319,7 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                     cache->box_half_size=(high-low)*.5f;
                     cache->bounds_revision=render_revision_;
                 }
-                if(!SourcePort::BoxInFrustum(*bounds_view,cache->box_center,cache->box_half_size,frustum_mask))continue;
+                if(!view.preparing_city&&!SourcePort::BoxInFrustum(*bounds_view,cache->box_center,cache->box_half_size,frustum_mask))continue;
                 const auto& half=cache->box_half_size;
                 const auto opacity=cache->blend_pass;
                 const auto* pass=opacity<material->passes.size()?&material->passes[opacity]:nullptr;
@@ -971,16 +1328,27 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                 const bool silhouette=original_scenery&&
                     ((pass&&((pass->alpha&0xffffff)==5||material->alpha_cutoff>1))||
                      (half[Y]>72.f&&half[Y]>2.f*std::max(half[X],half[Z])));
-                if(limit_props&&!silhouette&&pass&&!(pass->alpha&0xffffff)&&
-                   !(pass->flags&(1|2|(1<<11)))&&!material->grass&&
-                   SourcePort::OutsideStaticPropRadius(view,cache->box_center,half)){
+                const bool range_candidate=!silhouette && pass && !(pass->alpha&0xffffff) &&
+                    !(pass->flags&(1|2|(1<<11))) && !material->grass;
+                if(limit_props && range_candidate && SourcePort::OutsideStaticPropRadius(view,cache->box_center,half)){
                     if(view.detail_stats){
                         ++view.detail_stats->range_meshes;
                         view.detail_stats->range_triangles+=full_triangles.size()/3;
                     }
                     continue;
                 }
-                if(!model_&&!silhouette&&(!view.small_props_only||(half[Y]<56.f&&std::max(half[X],half[Z])<92.f))&&SourcePort::TinyDistantMesh(*bounds_view,cache->box_center,half)){
+                const bool compact_detail=half[Y]<56.f&&std::max(half[X],half[Z])<92.f;
+                const bool prop_detail=view.ReducedScenery() && original_scenery && half[Y]<240.f &&
+                    std::max(half[X],half[Z])<320.f && std::min({half[X],half[Y],half[Z]})>5.f;
+                const bool tiny_trim=view.ReducedScenery() && original_scenery && half[Y]<48.f &&
+                    std::max(half[X],half[Z])<72.f && !material->grass;
+                const bool size_test=!model_&&(tiny_trim||(!silhouette&&(!view.small_props_only||compact_detail||prop_detail)));
+                if(fast_sector && mesh.lods.size()==1 && mesh.distant_triangles.empty()){
+                    static_checks=RenderMeshCache::Warm;
+                    if(range_candidate)static_checks|=RenderMeshCache::CheckRange;
+                    if(size_test)static_checks|=RenderMeshCache::CheckSize;
+                }
+                if(size_test&&SourcePort::TinyDistantMesh(*bounds_view,cache->box_center,half)){
                     if(view.detail_stats){
                         ++view.detail_stats->meshes;
                         view.detail_stats->triangles+=full_triangles.size()/3;
@@ -1026,12 +1394,13 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
             if(immutable)immutable=!(material->passes[base_pass].flags&(1|2|(1<<11)));
             if(original_scenery&&immutable&&view.backface_static&&bounds_view->frustum_positive_winding&&
                SourcePort::WorldMaterialCullsBackfaces(*material,material->passes[blend_pass].alpha&0xffffff)){
+                if(static_checks)static_checks|=RenderMeshCache::CheckFacing;
                 const auto& bounds_center=full_cache->box_center;
                 if(!cache->facing_ready){
                     cache->facing=SourcePort::BuildStaticFacingBounds(original,cache->topology,*cache->indices,bounds_center);
                     cache->facing_ready=true;
                 }
-                if(SourcePort::FacesAwayFromBothEyes(cache->facing,*bounds_view,bounds_center,full_cache->box_half_size)){
+                if(!view.preparing_city&&SourcePort::FacesAwayFromBothEyes(cache->facing,*bounds_view,bounds_center,full_cache->box_half_size)){
                     if(view.detail_stats){
                         ++view.detail_stats->backface_meshes;
                         view.detail_stats->backface_triangles+=triangles.size()/3;
@@ -1040,6 +1409,9 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                 }
             }
             uint32 distant_color=0;
+            // Lock the immutable mesh only once. The distance hysteresis
+            // and the retained draw below use the same validated revision.
+            auto saved=immutable && cache->revision==render_revision_ ? cache->retained.lock() : nullptr;
             if(view.old_player_lod && original_scenery && immutable && !material->sorted &&
                material->alpha_cutoff<=1 && material->passes.size()==1 && !material->grass &&
                !(material->passes.front().alpha&0xffffff) && overrides_.empty() && cache->bounds_revision==render_revision_){
@@ -1048,59 +1420,61 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                 const bool small=std::max({half[X],half[Y],half[Z]})<80.f;
                 // Use the same choice for both eyes. Keep close props textured
                 // and allow a margin when crossing the distance threshold.
-                auto last=cache->retained.lock();
-                const float limit=last && last->distant_color?750.f:950.f;
+                const float limit=saved && saved->distant_color?750.f:950.f;
                 if(dictionary_ && pass.texture && (cache!=full_cache ||
                     (small && (cache->box_center-view.position).LengthSqr()>limit*limit))){
                     if(auto* tex=SourcePort::world_texture(view,*dictionary_,pass.texture))
                         distant_color=tex->DistantColor();
                 }
             }
-            if(immutable&&cache->revision==render_revision_){if(auto saved=cache->retained.lock();saved && saved->distant_color==distant_color){
-                if(view.detail_stats)++view.detail_stats->retained_hits;
-                const auto group=out.size();
-                auto prepare_batch=[&](SourcePort::WorldBatch& batch){
-                    static_cast<SourcePort::WorldDrawState&>(batch)=*saved;
-                    // A material survives a dictionary edit independently of its sampler.
-                    batch.texture=nullptr;
-                    const auto texture=material->passes[base_pass].texture;
-                    if(texture && !saved->texture && view.detail_stats)++view.detail_stats->flat_meshes;
-                    if(texture && saved->texture){
-                        Dbg_Assert(dictionary_);
-                        batch.texture=SourcePort::world_texture(view,*dictionary_,texture);
-                        Dbg_Assert(batch.texture);
-                    }
-                    batch.indices=saved->indices;batch.retained=std::move(saved);
-                    batch.distance=distance_squared;batch.group=group;
-                    if(view.group_static_materials&&static_materials_&&batch.opaque)static_materials_->Bind(batch,cache->material);
-                };
-                if(view.refine_static_leaves)prepare_batch(out.emplace_back());
-                else{
-                    SourcePort::WorldBatch batch;
-                    prepare_batch(batch);
-                    out.push_back(std::move(batch));
-                }
-                continue;}}
+            if(saved && saved->distant_color==distant_color){
+                emit_retained(cache,std::move(saved));
+                continue;}
 
             std::vector<Mth::Vector> positions,normals;
+            const bool fixed_quad=performance && (view.old_player_lod||fast_ny) && billboard && !model_ &&
+                bones_.empty() && render_transform_identity_ && source==&original && !sky_ &&
+                !raw_colors && !projection_receiver && !overlay_passes && cache->topology.vertices.size()==4;
+            Mth::Vector rotated[4];
+            const Mth::Vector* rotated_positions=nullptr;
             auto pose_on_cpu=[&]{
-                const bool measure_pose=view.profile_pose&&view.detail_stats&&!bones_.empty();
-                const auto pose_started=measure_pose?source_clock_now():0;
-                const bool posed=cache?SourcePort::PoseRenderTopology(*source,cache->topology,bones_.empty()?nullptr:bones_.data(),bones_.size(),positions,need_normals?&normals:nullptr)
-                    :SourcePort::PoseSector(*source,bones_.empty()?nullptr:bones_.data(),bones_.size(),positions,&normals,&mesh);
-                if(measure_pose)view.detail_stats->pose_ticks+=source_clock_now()-pose_started;
-                Dbg_MsgAssert(posed,("Original geometry has no valid skeleton pose %08x",source->checksum));
+                if(fixed_quad && cache->quad && cache->quad->revision==render_revision_){
+                    const auto& quad=*cache->quad;
+                    Mth::Vector right,up,at;
+                    facing_axes(view,source->billboard_type==2,quad.up,right,up,at);
+                    for(unsigned j=0;j<4;++j){
+                        const auto& p=quad.offsets[j];
+                        rotated[j]=quad.pivot+right*p[X]+up*p[Y]+at*p[Z];
+                        rotated[j][W]=1;
+                    }
+                    rotated_positions=rotated;
+                }else{
+                    const bool measure_pose=view.profile_pose&&view.detail_stats&&!bones_.empty();
+                    const auto pose_started=measure_pose?source_clock_now():0;
+                    const bool posed=cache?SourcePort::PoseRenderTopology(*source,cache->topology,bones_.empty()?nullptr:bones_.data(),bones_.size(),positions,need_normals?&normals:nullptr)
+                        :SourcePort::PoseSector(*source,bones_.empty()?nullptr:bones_.data(),bones_.size(),positions,&normals,&mesh);
+                    if(measure_pose)view.detail_stats->pose_ticks+=source_clock_now()-pose_started;
+                    Dbg_MsgAssert(posed,("Original geometry has no valid skeleton pose %08x",source->checksum));
+                    if(billboard){
+                        if(fixed_quad && !cache->quad){
+                            SourcePort::RootHeapScope storage;
+                            cache->quad=std::make_unique<SourcePort::BillboardQuad>();
+                        }
+                        face_billboard(*source,triangles,view,model_matrix,positions,normals,fixed_quad?cache->quad.get():nullptr);
+                        if(fixed_quad)cache->quad->revision=render_revision_;
+                        rotated_positions=positions.data();
+                    }
+                }
                 if(billboard){
-                    face_billboard(*source,triangles,view,model_matrix,positions,normals);
                     if(performance&&view.cull_static_meshes&&!sky_&&!projection_receiver){
                         // The authored box describes the unrotated quad.
                         // Test the actual posed geometry against both eyes.
-                        auto low=positions[triangles.front()];
+                        auto low=rotated_positions[triangles.front()];
                         auto high=low;
                         for(auto index:triangles){
                             for(unsigned axis=0;axis<3;++axis){
-                                low[axis]=std::min(low[axis],positions[index][axis]);
-                                high[axis]=std::max(high[axis],positions[index][axis]);
+                                low[axis]=std::min(low[axis],rotated_positions[index][axis]);
+                                high[axis]=std::max(high[axis],rotated_positions[index][axis]);
                             }
                         }
                         if(!SourcePort::BoxInFrustum(*bounds_view,(low+high)*.5f,(high-low)*.5f,0x3f))return false;
@@ -1113,7 +1487,7 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
             // Position-only skin uses the original CAS topology and material.
             // Effects that need posed normals still use the CPU.
             const bool skin_pilot=asset_->moscow_guard_skin||(local_player&&view.test_player_skin)||
-                (view.city_stereo_fast&&asset_->pedestrian_skin&&model_);
+                ((view.city_stereo_fast||view.old_player_lod)&&asset_->pedestrian_skin&&model_);
             bool use_skin=view.gpu_skin&&!overlay_passes&&performance&&skin_pilot&&
                 cache&&source==&original&&!billboard&&!need_normals&&
                 !raw_colors&&!projection_receiver&&view.index_skinned&&!bones_.empty()&&
@@ -1166,13 +1540,10 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                 bool retain_cpu=false;
                 if(immutable){
                     const auto available=Mem::Manager::sHandle().BottomUpHeap()->ParentRegion()->MemAvailable();
-                    constexpr std::size_t reserve=4*1024*1024;
-                    // New 3DS has room in the original root arena but little
-                    // spare libc heap during frontend reloads. Retained CPU
-                    // payloads use root blocks only while a 4 MiB gameplay
-                    // reserve remains. Low-memory and Old 3DS keep the old
-                    // non-retaining/native path. No named model heap owns it.
-                    if(view.mesh_retention&&available>0&&std::size_t(available)>reserve&&
+                    const std::size_t reserve=view.old_player_lod?1664*1024:4*1024*1024;
+                    // A named model heap must not own immutable scene data.
+                    // Keep the gameplay reserve even on the compact Old layout.
+                    if((view.mesh_retention||view.preparing_city)&&available>0&&std::size_t(available)>reserve&&
                        entries<=(std::size_t(available)-reserve)/sizeof(SourceRenderVertex)){
                         SourcePort::RootHeapScope storage;
                         batch.vertices.reserve(entries);
@@ -1180,13 +1551,16 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                     }else{
                         SourcePort::NativeHeapScope storage;
                         batch.vertices.reserve(entries);
+                        // This storage can already be pinned by the GPU.
+                        // A second reference in the CPU FIFO can exhaust
+                        // malloc when the camera exposes a busy street.
                     }
                 }else batch.vertices.reserve(entries);
                 if(shard_lighting)batch.shard_lighting.reserve(triangles.size());
                 auto texture=animated?animation.passes[pi].texture:pass.texture;if(texture&&!projection_receiver){Dbg_Assert(dictionary_);batch.texture=SourcePort::world_texture(view,*dictionary_,texture);Dbg_MsgAssert(batch.texture,("Original material %08x missing texture %08x",material->checksum,texture));}
                 if(distant_color){batch.texture=nullptr;if(view.detail_stats)++view.detail_stats->flat_meshes;}
                 auto override=overrides_.find({material->checksum,pi});const Override* change=override==overrides_.end()?nullptr:&override->second;
-                const bool attributes=performance&&!overlay&&(model_||!bones_.empty())&&!billboard&&!animated&&!(pass.flags&8)&&!raw_colors&&!projection_receiver;
+                const bool attributes=performance&&!overlay&&(fixed_quad||((model_||!bones_.empty())&&!billboard))&&!animated&&!(pass.flags&8)&&!raw_colors&&!projection_receiver;
                 const bool reuse_attributes=attributes&&cache->attributes_revision==attributes_revision_&&cache->attributes.size()==cache->topology.vertices.size();
                 if(attributes&&!reuse_attributes){SourcePort::RootHeapScope storage;cache->attributes.resize(cache->topology.vertices.size());}
                 const bool packed_pose=reuse_attributes&&!use_skin&&(source->flags&16)&&(indexed||expand_pose);
@@ -1211,11 +1585,12 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                     cpu_pose_ready=true;
                 }
                 for(std::size_t entry=0;entry<(packed_pose?0:entries);++entry){auto compact=indexed||expand_pose?entry:triangles[entry];auto vi=cache?cache->topology.vertices[compact]:compact;
-                    auto p=(use_authored_positions||use_skin)?authored_position(source->Position(vi)):positions[compact];
+                    auto p=(use_authored_positions||use_skin)?authored_position(source->Position(vi)):(billboard?rotated_positions[compact]:positions[compact]);
                     if(!billboard&&!performance)p=transformed(p,model_matrix);
                     if(reuse_attributes){const auto& a=cache->attributes[compact];batch.vertices.push_back({p[0],p[1],p[2],a.r,a.g,a.b,a.a,a.u,a.v});continue;}
                     Mth::Vector n(0,1,0,0);
-                    if(need_normals)n=(billboard||performance)?normals[compact]:transformed(normals[compact],model_matrix);n[3]=0;
+                    if(need_normals&&!fixed_quad)n=(billboard||performance)?normals[compact]:transformed(normals[compact],model_matrix);
+                    n[3]=0;
                     if(sky_&&!performance)for(unsigned c=0;c<3;++c)p[c]+=view.position[c];
                     float u=0,v=0;
                     if(batch.texture){if((pass.flags&8)&&!performance){float len=n.Length();if(len>0){float nx=0,ny=0;for(unsigned c=0;c<3;++c){nx+=n[c]/len*view.axes[0][c];ny+=n[c]/len*view.axes[1][c];}u=.5f+nx*pass.env_tiling[0]*.5f;v=.5f-ny*pass.env_tiling[1]*.5f;}}
@@ -1310,7 +1685,14 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                     auto saved=std::make_shared<SourcePort::StaticWorldMesh>();
                     static_cast<SourcePort::WorldDrawState&>(*saved)=static_cast<const SourcePort::WorldDrawState&>(batch);
                     saved->distant_color=distant_color;
+                    saved->texture_checksum=material->passes[base_pass].texture;
+                    batch.transient_transform=transient_transform;
+                    cache->static_checks=static_checks;
                     saved->vertices=std::move(batch.vertices);saved->indices=batch.indices;saved->owner=render_owner_;saved->serial=++static_mesh_serial;
+                    if(original_scenery && static_materials_->HasAtlas() && saved->texture && saved->mesh_uv &&
+                       saved->opaque && saved->depth_write && !saved->environment && !saved->u_address &&
+                       !saved->pass && !saved->blend && !saved->z_bias && !saved->camera_relative)
+                        saved->atlas_origin=static_materials_->AtlasOrigin(cache->material,saved->vertices);
                     if(view.prepare_source_strips && original_scenery && cache==full_cache && index_static &&
                        batch.opaque && batch.depth_write && !batch.pass && !batch.environment && !batch.z_bias &&
                        !hide_mask_ && material->passes.size()==1 && !material->grass && triangles.size()>=192){
@@ -1324,7 +1706,7 @@ void CNativeGeom::Gather(const SourcePort::WorldView& view,uint32 time,std::vect
                     }
                     cache->retained=saved;cache->revision=render_revision_;batch.retained=std::move(saved);
                     if(view.detail_stats)++view.detail_stats->retained_builds;
-                    if(retain_cpu)view.mesh_retention->Remember(batch.retained);
+                    if(retain_cpu && view.mesh_retention)view.mesh_retention->Remember(batch.retained);
                     if(view.group_static_materials&&static_materials_&&batch.opaque)static_materials_->Bind(batch,cache->material);
                 }
                 if(local_player&&view.detail_stats){

@@ -78,14 +78,26 @@ bool PoseSector(const SectorAsset& s,const Mth::Matrix* bones,int count,std::vec
 }
 namespace {
 bool CompactRenderTopology(const SectorAsset& sector, const std::vector<uint16>& indices, RenderTopology& result) {
-    std::vector<int> remap(sector.VertexCount(), -1);
+    if(indices.empty())return true;
+    // Most props have a small local index range. Allocate the retained
+    // vertex list exactly once, in first-use order, even after eviction.
+    const std::size_t n=std::min<std::size_t>(sector.VertexCount(),65536);
+    int local[128];
+    std::vector<int> large;
+    if(n>std::size(local))large.resize(n);
+    auto* remap=large.empty()?local:large.data();
+    std::fill_n(remap,n,-1);
+    std::size_t referenced=0;
+    for(uint16 index:indices){
+        if(index>=n)return false;
+        if(remap[index]==-1){remap[index]=-2;++referenced;}
+    }
+    result.vertices.reserve(referenced);
     result.triangles.reserve(indices.size());
-    for (auto index : indices) {
-        if (index >= sector.VertexCount()) return false;
-        auto& compact = remap[index];
-        if (compact < 0) {
-            if (result.vertices.size() > 65535) return false;
-            compact = result.vertices.size();
+    for(uint16 index:indices){
+        auto& compact=remap[index];
+        if(compact<0){
+            compact=int(result.vertices.size());
             result.vertices.push_back(index);
         }
         result.triangles.push_back(uint16(compact));

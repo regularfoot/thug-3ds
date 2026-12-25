@@ -84,19 +84,36 @@ void CNativeNewParticle::Advance(float dt){
         streams_.pop_front();
     }
 }
-std::vector<SourcePort::ParticleSample> CNativeNewParticle::Samples()const{
-    Dbg_Assert(built_);Mth::Vector s0,s1,s2,p0,p1,p2;coefficients(m_params,true,s0,s1,s2);coefficients(m_params,false,p0,p1,p2);
+namespace {
+template<class Streams>
+std::size_t sample_capacity(const Streams& streams){
+    std::size_t n=0;
+    for(const auto& stream:streams)if(stream.count>0)n+=std::size_t(stream.count);
+    return n;
+}
+// Sampling is read-only. Both the reference path and the renderer walk
+// the same stream-local seeds in the same order, including for eye two.
+template<class Streams,class Emit>
+void visit_samples(const CParticleParams& m_params,const Streams& streams_,Emit emit){
+    Mth::Vector s0,s1,s2,p0,p1,p2;coefficients(m_params,true,s0,s1,s2);coefficients(m_params,false,p0,p1,p2);
     // Original random vector components lie in [1,2); subtracting 1.5 of
     // the box polynomial centres the emitter/spread without invented paths.
     p0-=1.5f*s0;p1-=1.5f*s1;p2-=1.5f*s2;
-    std::vector<SourcePort::ParticleSample> result;
     for(const auto& stream:streams_){uint32 seed=stream.seed;float age=stream.age;
         for(int i=0;i<stream.count;++i,age-=stream.interval){Mth::Vector random;for(unsigned c=0;c<4;++c)random[c]=1+next_random(seed)/16384.f;
             if(age<0||age>m_params.m_Lifetime)continue;
             auto spread=s0+age*s1+age*age*s2;spread.Scale(random);auto pos=p0+age*p1+age*age*p2+spread;
-            float radius=pos[3];pos[3]=1;result.push_back({pos,radius,color_at(m_params,age)});
+            float radius=pos[3];pos[3]=1;emit(SourcePort::ParticleSample{pos,radius,color_at(m_params,age)});
         }
-    }return result;
+    }
+}
+}
+std::vector<SourcePort::ParticleSample> CNativeNewParticle::Samples()const{
+    Dbg_Assert(built_);
+    std::vector<SourcePort::ParticleSample> result;
+    result.reserve(sample_capacity(streams_));
+    visit_samples(m_params,streams_,[&](const auto& sample){result.push_back(sample);});
+    return result;
 }
 void CNativeNewParticle::Gather(const SourcePort::WorldView& view,std::vector<SourcePort::WorldBatch>& out)const{
     if(!built_||hidden_||m_params.m_Hidden||m_params.m_Suspended)return;
@@ -111,13 +128,40 @@ void CNativeNewParticle::Gather(const SourcePort::WorldView& view,std::vector<So
     SourcePort::WorldBatch batch;batch.blend=SourcePort::OriginalParticleBlend(m_params.m_BlendMode);batch.fixed_alpha=m_params.m_FixedAlpha;batch.cutoff=m_params.m_AlphaCutoff;
     batch.depth_write=false;batch.draw_order=1500;batch.distance=(m_bsphere-view.position).LengthSqr();
     if(m_params.m_Texture){batch.texture=dynamic_cast<CNativeTexture*>(CTexDictManager::sp_particle_tex_dict->GetTexture(m_params.m_Texture));Dbg_Assert(batch.texture);}
-    for(const auto& sample:Samples()){if(sample.radius<=0)continue;auto right=view.axes[0]*sample.radius,up=view.axes[1]*sample.radius;
-        Mth::Vector p[4]={sample.position-right-up,sample.position-right+up,sample.position+right+up,sample.position+right-up};const float u[4]={0,0,1,1},v[4]={1,0,0,1};
-        for(unsigned k:{0u,1u,2u,0u,2u,3u}){auto c=sample.color;batch.vertices.push_back({p[k][0],p[k][1],p[k][2],c.r,c.g,c.b,c.a,u[k],v[k]});}
+    const auto capacity=sample_capacity(streams_);
+    if(!capacity)return;
+    const bool indexed=view.old_player_lod && capacity<=65536/4;
+    std::shared_ptr<std::vector<uint16>> indices;
+    if(indexed){
+        indices=std::make_shared<std::vector<uint16>>();
+        indices->reserve(capacity*6);
     }
+    batch.vertices.reserve(capacity*(indexed?4:6));
+    visit_samples(m_params,streams_,[&](const SourcePort::ParticleSample& sample){
+        if(sample.radius<=0)return;
+        const auto right=view.axes[0]*sample.radius,up=view.axes[1]*sample.radius;
+        const auto left_edge=sample.position-right,right_edge=sample.position+right;
+        const auto c=sample.color;
+        const auto first=batch.vertices.size();
+        const auto corner=[&](const Mth::Vector& p,float u,float v){
+            batch.vertices.push_back({p[X],p[Y],p[Z],c.r,c.g,c.b,c.a,u,v});
+        };
+        corner(left_edge-up,0,1);
+        corner(left_edge+up,0,0);
+        corner(right_edge+up,1,0);
+        if(!indexed){
+            corner(left_edge-up,0,1);
+            corner(right_edge+up,1,0);
+        }
+        corner(right_edge-up,1,1);
+        if(indexed){
+            for(unsigned k:{0u,1u,2u,0u,2u,3u})indices->push_back(uint16(first+k));
+        }
+    });
+    batch.indices=std::move(indices);
     if(view.ambient_counts){
         auto& count=fountain?view.ambient_counts->fountain_elements:view.ambient_counts->other_particle_elements;
-        count+=unsigned(batch.vertices.size());
+        count+=unsigned(batch.ElementCount());
     }
     if(!batch.vertices.empty())out.push_back(std::move(batch));
 }

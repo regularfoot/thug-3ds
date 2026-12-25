@@ -1,6 +1,8 @@
+#include <source_port/city_matrix.h>
 #include <source_port/native_texture.h>
 #include <source_port/files.h>
 #include <source_port/application_os.h>
+#include <source_port/launch_paths.h>
 #include <source_port/graphics.h>
 #include <source_port/world_texture_bank.h>
 #include <source_port/native_projection.h>
@@ -19,7 +21,7 @@ uint64 texture_generation=1;
 constexpr unsigned kOldWorldTextureLimit = 32;
 unsigned pot(unsigned n){unsigned p=8;while(p<n&&p<1024)p*=2;return p;}
 bool compact_city_dictionary(const char* name) {
-    if (!name || !source_application_os_is_old_3ds()) return false;
+    if (!name || !(source_application_os_is_old_3ds() || SourcePort::ReducedNewScenery())) return false;
     std::string path(name);
     std::replace(path.begin(), path.end(), '/', '\\');
     if(strncasecmp(path.c_str(),"levels\\",7)!=0)return false;
@@ -102,12 +104,13 @@ std::size_t CNativeTexture::ReleaseUploadScratch(){
 bool CNativeTexture::upload(){
     controller();if(gpu_)return true;if(!SourcePort::GraphicsReady())return false;
     const auto configured_limit=source_render_options()->texture_limit;
-    const bool old_world=world_mips_ && source_application_os_is_old_3ds() && !target_ && !asset_.image && !asset_.font_palette;
-    const unsigned limit=old_world && configured_limit ? std::min(kOldWorldTextureLimit,configured_limit) : configured_limit;
+    const bool old_world=world_mips_ && (source_application_os_is_old_3ds() || SourcePort::ReducedNewScenery()) && !target_ && !asset_.image && !asset_.font_palette;
+    const bool reduce_world=CITY_TEST(CITY_TEXTURE64) && world_mips_ && !dirty_ && !target_ && !asset_.image && !asset_.font_palette;
+    const unsigned limit=reduce_world?64u:(old_world && configured_limit ? std::min(kOldWorldTextureLimit,configured_limit) : configured_limit);
     if ((compressed_group_ || disk_cache_ != SourcePort::TextureCacheFile::None) && !dirty_ && !target_) {
         SourcePort::ResourceBytes disk_payload;
         auto entry = compressed_entry_;
-        while(old_world && limit && entry.levels>1 && std::max(entry.width,entry.height)>limit)
+        while((old_world || reduce_world) && limit && entry.levels>1 && std::max(entry.width,entry.height)>limit)
             drop_base_mip(entry);
         const auto* tiled = compressed_group_ ? compressed_group_->data() + entry.offset : nullptr;
         if (!tiled && SourcePort::ReadDiskTexturePayload(disk_cache_, entry, disk_payload)) tiled = disk_payload.data();

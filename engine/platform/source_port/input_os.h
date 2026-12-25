@@ -19,6 +19,7 @@ uint16_t source_input_map_buttons(const SourceButtonMap* map, uint16_t physical)
 int source_input_load_map(const char* path, SourceButtonMap* map);
 int source_input_save_map(const char* path, const SourceButtonMap* map);
 void source_input_set_settings_root(const char* app_root);
+int source_input_compact_view(void);
 int source_input_open(void);
 int source_input_read(SourceInputSample* sample);
 void source_input_close(void);

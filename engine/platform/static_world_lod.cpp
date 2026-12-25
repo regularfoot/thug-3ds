@@ -1,5 +1,7 @@
+#include <source_port/city_matrix.h>
 #include <source_port/static_world_lod.h>
 #include <source_port/application_os.h>
+#include <source_port/launch_paths.h>
 #include <sys/file/filesys.h>
 #include <algorithm>
 #include <string>
@@ -151,9 +153,9 @@ void LoadSceneLods(const char* scene_name, SceneSignature scene, SceneAsset& ass
     const auto separator = filename.find_last_of("/\\");
     const auto base = separator == std::string::npos ? filename : filename.substr(separator + 1);
     if (base.size() <= 8 || strcasecmp(base.c_str() + base.size() - 8, ".scn.xbx")) return;
-    if (source_application_os_is_old_3ds()) load_scenery_effects(base.substr(0, base.size() - 8), scene, asset);
+    if (source_application_os_is_old_3ds() && !FullOldFreeSkate()) load_scenery_effects(base.substr(0, base.size() - 8), scene, asset);
     const auto path = "lods/" + base.substr(0, base.size() - 8) + ".3dl";
-    auto* file = source_application_os_is_old_3ds()?File::Open(("lods/old/"+base.substr(0,base.size()-8)+".3dl").c_str(),"rb"):nullptr;
+    auto* file = (source_application_os_is_old_3ds() || ReducedNewScenery() || CITY_TEST(CITY_LOD))?File::Open(("lods/old/"+base.substr(0,base.size()-8)+".3dl").c_str(),"rb"):nullptr;
     if(!file)file=File::Open(path.c_str(),"rb");
     if (!file) return;
     const auto size = File::GetFileSize(file);

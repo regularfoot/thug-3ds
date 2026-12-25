@@ -2,7 +2,7 @@
 #include <source_port/texture_cache.h>
 #include <source_port/graphics_os.h>
 #include <gfx/nxtexture.h>
-namespace SourcePort { uint64 WorldTextureGeneration(); }
+namespace SourcePort { class StaticWorldMaterials; uint64 WorldTextureGeneration(); }
 namespace Nx {
 class CNativeTexture final:public CTexture {
 public:
@@ -55,6 +55,7 @@ private:
     bool plat_is_transparent()const override;
     bool plat_combine_textures(CTexture*,bool)override;
     friend class CNativeTexDict;
+    friend class SourcePort::StaticWorldMaterials;
 };
 class CNativeTexDict final:public CTexDict {
 public:

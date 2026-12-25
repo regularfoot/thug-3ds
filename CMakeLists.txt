@@ -60,7 +60,7 @@ set(THUG_NATIVE_PLATFORM engine/platform/allocation.cpp engine/platform/memory.c
 list(APPEND THUG_NATIVE_PLATFORM engine/platform/render_assets.cpp engine/platform/scene_assets.cpp engine/platform/static_world_lod.cpp engine/platform/world_texture_bank.cpp engine/platform/texture_cache.cpp engine/platform/native_texture.cpp
     engine/platform/native_font.cpp engine/platform/native_font_factory.cpp engine/platform/native_ui.cpp
     engine/platform/mesh_assets.cpp engine/platform/native_mesh.cpp engine/platform/native_ui_gpu.cpp engine/platform/material_animation.cpp
-    engine/platform/native_lighting.cpp engine/platform/native_geom.cpp engine/platform/native_scene.cpp engine/platform/native_model.cpp engine/platform/native_world_gpu.cpp engine/platform/native_particles.cpp engine/platform/native_renderer.cpp)
+    engine/platform/native_lighting.cpp engine/platform/native_geom.cpp engine/platform/native_scene.cpp engine/platform/native_model.cpp engine/platform/native_world_gpu.cpp engine/platform/city_bake.cpp engine/platform/native_particles.cpp engine/platform/native_renderer.cpp)
 list(APPEND THUG_NATIVE_PLATFORM engine/platform/legacy_particle_draw.cpp engine/platform/legacy_particle_factory.cpp)
 list(APPEND THUG_NATIVE_PLATFORM engine/platform/native_effects.cpp engine/platform/weather_field.cpp engine/platform/native_weather.cpp)
 list(APPEND THUG_NATIVE_PLATFORM engine/platform/native_engine.cpp)

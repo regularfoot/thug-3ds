@@ -60,7 +60,7 @@ class OneClickTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 one_click.choose_folder('Choose game')
 
-    def run_build(self, fail_build=False):
+    def run_build(self, fail_build=False, mini_cia=True):
         calls = []
 
         def fake_run(args, **kwargs):
@@ -76,13 +76,15 @@ class OneClickTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     one_click.build(self.engine, self.game)
             else:
-                result = one_click.build(self.engine, self.game)
+                result = one_click.build(self.engine, self.game, mini_cia=mini_cia)
                 self.assertTrue(result.is_dir())
         return calls
 
     def test_inputs_are_read_only_and_result_uses_unique_folder(self):
         calls = self.run_build()
         rendered = [' '.join(call) for call in calls]
+        self.assertTrue(any('mini_cia.py fetch' in call and '/retail' not in call for call in rendered))
+        self.assertTrue(any('--network=none' in call and 'mini_cia.py pack' in call for call in rendered))
         self.assertTrue(any('target=/engine,readonly' in call for call in rendered))
         self.assertTrue(any('target=/retail,readonly' in call for call in rendered))
         self.assertTrue(any('--network=none' in call and 'make_sd.py' in call for call in rendered))
@@ -91,6 +93,11 @@ class OneClickTests(unittest.TestCase):
         self.assertFalse(any(call[:3] == ['docker', 'volume', 'rm'] and
                              call[-1] == one_click.CACHE for call in calls))
         self.assertEqual(len(list((self.root / 'out').iterdir())), 1)
+
+    def test_3dsx_only(self):
+        calls = self.run_build(mini_cia=False)
+        self.assertFalse(any('mini_cia.py' in ' '.join(call) for call in calls))
+        self.assertTrue(any('make_sd.py' in ' '.join(call) for call in calls))
 
     def test_build_failure_removes_owned_volume_without_creating_output(self):
         calls = self.run_build(fail_build=True)

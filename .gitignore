@@ -16,3 +16,8 @@ source-saves/
 *.elf
 *.bik
 *.dmp
+*.cia
+*.cxi
+*.bnr
+*.icn
+game-saves/

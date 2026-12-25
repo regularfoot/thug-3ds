@@ -8,6 +8,7 @@
 #include <source_port/graphics.h>
 #include <source_port/diagnostics.h>
 #include <source_port/thread_os.h>
+#include <gel/object/compositeobjectmanager.h>
 #include <gfx/nx.h>
 #include <gfx/nxparticlemgr.h>
 #include <gfx/nximposter.h>
@@ -49,8 +50,12 @@ void CEngine::s_plat_start_engine(){
 void CEngine::sShutdownNativeEngine(){
     Dbg_Assert(source_thread_is_controller()&&started&&SourcePort::GraphicsReady());
     Dbg_Assert(source_graphics_wait()==0);
-    // Original Main has stopped all game modules before this scope ends.
-    // Keep their actual object/QB/singleton owners alive for particle cleanup.
+    // A direct quit from a level skips Skate::Cleanup. Particle components
+    // unregister from the live manager in their destructors. Drain level
+    // objects here, before releasing the particle table or any scenes.
+    auto* objects = Obj::CCompositeObjectManager::Instance();
+    objects->DestroyAllObjects();
+    objects->FlushDeadObjects();
     SourcePort::ReleaseLoadingScreen();destroy_all_particles();mp_particle_manager->Cleanup();
     SourcePort::ReleaseOriginalEffectTables();
     mp_imposter_manager->Cleanup();

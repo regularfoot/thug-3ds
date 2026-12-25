@@ -1,3 +1,4 @@
+#include <source_port/city_matrix.h>
 #include <core/defines.h>
 #include <source_port/launch_paths.h>
 #include <source_port/files.h>
@@ -26,6 +27,8 @@ bool skip_opening = false;
 bool performance_route = false;
 int trial_level = -1;
 bool hide_vancouver_ambient = true;
+bool compact_ambient = false;
+bool reduced_new_scenery = false;
 bool compare_city_options = false;
 bool moscow_turn_trial = false;
 bool compare_release_turn = false;
@@ -51,6 +54,9 @@ void read_startup_options(const std::string& root) {
     skip_opening = stat((root + "/skip_opening.txt").c_str(), &st) == 0 && S_ISREG(st.st_mode);
     performance_route = stat((root + "/perf_route.txt").c_str(), &st) == 0 && S_ISREG(st.st_mode);
     const auto marker=[&](const char* name){return stat((root + "/" + name).c_str(),&st)==0 && S_ISREG(st.st_mode);};
+    compact_ambient = marker("compact_ambient.txt");
+    if (source_application_os_is_old_3ds() && !marker("full_ambient.txt"))
+        compact_ambient = true;
     hide_vancouver_ambient = !marker("show_vancouver_fountains.txt") || marker("no_vancouver_ambient.txt");
     moscow_turn_trial = performance_route && marker("compare_moscow_turn.txt");
     manhattan_turn = moscow_turn_trial && marker("compare_manhattan_night.txt");
@@ -130,7 +136,8 @@ bool FreeSkateLevelMenuOverride(unsigned script, unsigned game_type, bool career
     return script == 0x780f8810 || script == 0xb8a8f7ed || script == 0xa2f7cb51;
 }
 
-bool OldFreeSkateAmbientDisabled() {
+bool ReducedNewScenery() { return reduced_new_scenery; }
+bool OldFreeSkate() {
 #ifdef __3DS__
     if (!source_application_os_is_old_3ds()) return false;
     auto* skate = Mdl::Skate::Instance();
@@ -167,6 +174,11 @@ bool OldFreeSkateAmbientDisabled() {
 #endif
 }
 
+// Do not tie renderer selection or camera distance to the scene contents.
+// Old 3DS defaults to compact scenery. The selection is read once per launch.
+bool OldFreeSkateAmbientDisabled() { return compact_ambient && OldFreeSkate(); }
+bool FullOldFreeSkate() { return !compact_ambient && OldFreeSkate(); }
+
 bool OmitSceneryScript(unsigned checksum) {
     switch(checksum){
         case 223617057u: case 2871208853u: // All-star sign
@@ -198,7 +210,7 @@ bool IsAmbientModelPath(const char* name) {
 
 bool OmitAmbientNode(Script::CStruct* node) {
 #ifdef __3DS__
-    if (!source_application_os_is_old_3ds()) return false;
+    if (!OldFreeSkateAmbientDisabled()) return false;
     uint32 type = 0;
     node->GetChecksum(0x12b4e660 /* Class */, &type);
     uint32 subtype = 0;
@@ -333,6 +345,7 @@ void ConfigureGameLaunchPaths(int argc,char** argv){
     Dbg_MsgAssert(OpenDiagnosticLog(paths.journal.c_str()),("Cannot open this build's journal: %s",paths.journal.c_str()));
     source_input_set_settings_root(paths.root.c_str());
     read_startup_options(paths.root);
+    Log("THUG_BUILD id=%s",THUG_SOURCE_BUILD);
     Log("Whole original source-engine launch: resources=%s isolated-saves=%s",paths.data.c_str(),paths.saves.c_str());
 #ifdef THUG_ARM_LTO
     Log("ARM_LTO enabled=1");

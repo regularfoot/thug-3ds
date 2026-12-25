@@ -2,6 +2,7 @@
 #include <source_port/mesh_assets.h>
 #include <source_port/thread_os.h>
 #include <source_port/native_texture.h>
+#include <source_port/city_bake.h>
 #include <source_port/native_lighting.h>
 #include <gfx/nxgeom.h>
 #include <gfx/nxscene.h>
@@ -14,6 +15,12 @@ class WorldOcclusion;
 class WorldMeshRetention;
 class WorldTextureLookup;
 struct WorldDetailStats {unsigned worker_items=0;unsigned shared_positions=0,ped_visible=0,ped_far=0,ped_samples=0,ped_replays=0,distant_prop_sectors=0,texture_hits=0,texture_misses=0,local_parts=0,local_triangles=0,local_array_parts=0,meshes=0,triangles=0,lod_meshes=0,lod_triangles_saved=0,flat_meshes=0,partition_skipped=0,material_meshes=0,material_groups=0,range_meshes=0,range_triangles=0,backface_meshes=0,backface_triangles=0,occluded_sectors=0,skin_draws=0,retained_hits=0,retained_builds=0;uint64 pose_ticks=0,gather_ticks=0,sort_ticks=0,coalesce_ticks=0,group_ticks=0;};
+// Source offsets are immutable. The facing axes and the final box test
+// still use this frame's camera, including both eyes.
+struct BillboardQuad {
+    Mth::Vector pivot,up,offsets[4];
+    uint64 revision=0;
+};
 struct AmbientEffectCounts {
     unsigned fountain_visible=0,fountain_elements=0,weather_elements=0,legacy_elements=0,other_particle_elements=0;
 };
@@ -34,14 +41,20 @@ struct WorldView {
     bool performance=false,retain_static=true,cull_static_meshes=true,index_skinned=true;
     bool partition_static=true,inherit_partition_planes=true,group_static_materials=true,direct_static_positions=true;
     bool direct_partition_gather=false;
+    uint64 city_cell_stamp=0; // zero for snapshots, independent views and offline preparation
+    bool preparing_city=false;
     WorldOcclusion* occlusion=nullptr;
     WorldMeshRetention* mesh_retention=nullptr;
+    std::size_t* native_topology_budget=nullptr; // only valid during gather
     WorldTextureLookup* texture_lookup=nullptr;
     const Nx::CModel* local_model=nullptr; // original local skater only, frame lifetime
     bool local_arrays=false; // independent submission path for Moscow
     bool profile_pose=false;
     bool gpu_skin=false;
     bool test_player_skin=false, old_player_lod=false;
+    // Scenery quality is independent of the model's memory and GPU path.
+    bool reduced_new_scenery=false;
+    bool ReducedScenery() const { return old_player_lod || reduced_new_scenery; }
     float static_detail_pixels=0,static_prop_radius=0,city_prop_radius=0;
     float static_world_radius=0;
     bool preserve_arena_landmarks=false;
@@ -63,10 +76,11 @@ struct WorldDrawState {
     Nx::CNativeTexture* texture=nullptr;
     uint32 material=0,blend=0;unsigned fixed_alpha=128,cutoff=0,u_address=0,v_address=0,filter=0;
     bool mesh_uv=false,environment=false,camera_relative=false,cull=false,depth_write=true,sky=false,ignore_vertex_alpha=false,opaque=true,no_skater_shadow=false,fog_disabled=false;
+    short atlas_origin=StaticAtlas::Invalid; // occupies the existing alignment gap
     float draw_order=0,distance=0,z_bias=0;unsigned pass=0;std::size_t group=0;
 };
 struct StaticWorldMesh:WorldDrawState {
-    uint32 distant_color=0;
+    uint32 distant_color=0, texture_checksum=0;
     std::vector<SourceRenderVertex> vertices;
     std::shared_ptr<const std::vector<uint16>> indices;
     std::vector<uint16> source_strip;
@@ -103,16 +117,19 @@ struct WorldBatch:WorldDrawState {
     std::shared_ptr<const std::vector<uint16>> indices;
     // CPU topology used to expand the Moscow player directly into a flat GPU stream.
     bool expand_on_upload=false;
-    bool GpuIndexed()const{return indices&&!expand_on_upload;}
+    bool transient_transform=false;
+    short atlas_shift=StaticAtlas::Invalid; // frame only, never baked into CPU vertices
+    const CitySpan* baked=nullptr; // scene lifetime; already in PICA UV space
+    bool GpuIndexed()const{return baked ? bool(baked->part.flags&16) : indices&&!expand_on_upload;}
     // Frame-only. The owning scene and geoms outlive gather and submit.
     SourceGpuMesh* skin_mesh=nullptr;
     const Mth::Matrix* skin_transform=nullptr;
     std::size_t skin_vertices=0;
     const StaticWorldMaterials* static_materials=nullptr;
     uint32 material_group=0;
-    std::size_t ElementCount()const{return indices?indices->size():VertexData().size();}
+    std::size_t ElementCount()const{return baked?baked->part.elements:indices?indices->size():VertexData().size();}
     const std::vector<SourceRenderVertex>& VertexData()const{return retained?retained->vertices:vertices;}
-    std::size_t VertexCount()const{return expand_on_upload?indices->size():(skin_mesh?skin_vertices:VertexData().size());}
+    std::size_t VertexCount()const{return baked?baked->part.count:expand_on_upload?indices->size():(skin_mesh?skin_vertices:VertexData().size());}
 };
 struct WorldBasePasses {unsigned diffuse,opacity;};
 struct StaticFacingBounds {
@@ -123,18 +140,41 @@ WorldBasePasses FindWorldBasePasses(const MaterialAsset&);
 void SetWorldMaterialState(WorldDrawState&,const MaterialAsset&,unsigned pass,unsigned diffuse,unsigned opacity,bool sky,bool performance,bool no_shadow);
 class StaticWorldMaterials {
 public:
-    StaticWorldMaterials(const SceneAsset&,const Nx::CTexDict*);
+    StaticWorldMaterials(const SceneAsset&,const Nx::CTexDict*,bool atlas=false,
+                         std::shared_ptr<CityBake> baked={},CityBake* output=nullptr);
+    const std::shared_ptr<const CityBake>& Baked()const{return baked_;}
+    const CitySpan* PackedSector(size_t id)const{return baked_?baked_->Sector(id):nullptr;}
     void Bind(WorldBatch&,std::size_t material)const;
+    bool HasAtlas()const{return !pages_.empty();}
+    short AtlasOrigin(std::size_t material,const std::vector<SourceRenderVertex>& vertices)const {
+        if(material>=slots_.size()||!slots_[material].page)return StaticAtlas::Invalid;
+        return StaticAtlas::Origin(vertices,slots_[material].vertical);
+    }
     std::size_t GroupCount()const{return groups_;}
     std::size_t MaterialIndex(uint32 checksum)const;
 private:
     struct Entry {std::uintptr_t texture=0;uint32 group=0;};
+    struct Slot {
+        Nx::CNativeTexture* page=nullptr;
+        const ResourceBytes* payload=nullptr;
+        uint64 revision=0;
+        short offset=0;
+        bool vertical=false;
+        uint32 groups[2]{};
+    };
+    friend struct CityBake;
+    void BuildAtlas(const SceneAsset&,const Nx::CTexDict&,CityBake*);
+    bool InstallAtlas(const SceneAsset&,const Nx::CTexDict&,CityBake&);
+    std::shared_ptr<const CityBake> baked_;
+    std::vector<std::unique_ptr<Nx::CNativeTexture>> pages_;
+    std::vector<Slot> slots_;
     std::vector<std::array<Entry,2>> materials_;
     std::vector<std::pair<uint32,uint32>> material_indices_;
     uint32 groups_=0;
 };
 struct WorldResidencyStats {std::size_t bytes=0,meshes=0,hits=0,uploads=0,evictions=0,streamed=0,draws=0,stream_vertices=0,stream_uploads=0,indexed_meshes=0,static_indexed_runs=0,stream_indices=0,budget=0,prefix_hits=0,strip_runs=0,strip_saved_indices=0;};
 constexpr std::size_t StaticWorldVertexBudget=4*1024*1024;
+std::size_t OldStaticWorldBudget(std::size_t resident_bytes,std::size_t linear_free,std::size_t arena_free,std::size_t arena_capacity=0);
 std::size_t CityStaticWorldBudget(std::size_t resident_bytes,std::size_t linear_free,std::size_t arena_free,bool keep_turn_buffers=false);
 struct WorldDrawRun {
     const WorldBatch* first=nullptr;
@@ -173,7 +213,7 @@ bool GatherNativeWorld(const WorldView&,uint32,std::vector<WorldBatch>&,bool gro
 bool SortWorldBatches(std::vector<WorldBatch>&,bool group_opaque,WorldDetailStats* detail=nullptr,SourceFrameWorker* worker=nullptr);
 void CoalesceOpaqueWorldBatches(std::vector<WorldBatch>&,std::size_t sorted_prefix=0);
 unsigned GroupStaticMaterialWindows(const WorldView&,std::vector<WorldBatch>&);
-unsigned GroupScreenDisjointWorldBatches(const WorldView&,std::vector<WorldBatch>&,bool merge_materials=true);
+unsigned GroupScreenDisjointWorldBatches(const WorldView&,std::vector<WorldBatch>&,bool merge_materials=true,bool dense=false);
 void PrepareWorldMaterial(const WorldDrawState&,SourceDrawPacket&);
 void ReleaseNativeWorldRegistry();
 // Batch indices change with visibility. A slot must not retain an unrelated
@@ -189,9 +229,20 @@ public:
 private:
     struct Buffer {SourceGpuMesh* gpu=nullptr;std::size_t capacity=0,index_capacity=0;};
     Buffer streaming_;
-    struct Resident {std::vector<std::shared_ptr<const StaticWorldMesh>> meshes;SourceGpuMesh* gpu=nullptr;std::size_t capacity=0,index_capacity=0;float u_scale=1,v0=0,v1=1;uint64 last_seen=0;bool source_strip=false;};
+    struct Resident {std::vector<std::shared_ptr<const StaticWorldMesh>> meshes;SourceGpuMesh* gpu=nullptr;std::size_t capacity=0,index_capacity=0;float u_scale=1,v0=0,v1=1;uint64 last_seen=0;
+        Resident *older=nullptr,*newer=nullptr;
+        uint64 key=0;
+        bool source_strip=false,linked=false;
+    };
+    Resident *oldest_=nullptr,*newest_=nullptr;
+    std::size_t linked_count_=0;
     using Residency = std::multimap<uint64,Resident>;
     Residency resident_;
+    std::weak_ptr<const CityBake> page_scene_;
+    std::vector<SourceGpuMesh*> page_meshes_;
+    std::size_t page_bytes_=0;
+    void ClearCellPages();
+    void PlanCellPages(std::size_t budget);
     // A serial hints at the previous exact run. The multimap remains the
     // owner and handles collisions, alternate lengths and prefix matches.
     std::vector<Residency::iterator> recent_runs_;
@@ -201,6 +252,7 @@ private:
         uint64 key=0;
         float u=1,v0=0,v1=1;
         bool keep=false,deferred=false;
+        SourceGpuMesh* page=nullptr;
     };
     struct RunObservation {uint64 serial=0,tail=0;unsigned frame=0;};
     std::vector<RunObservation> observed_;
@@ -209,6 +261,8 @@ private:
     std::vector<WorldDrawRun> runs_;
     std::vector<SourceDrawPacket> packets_;
     uint64 frame_=0;WorldResidencyStats stats_;
+    void unlink(Resident&);
+    void touch(Residency::iterator);
     void evict(Residency::iterator);
 };
 }
@@ -223,6 +277,7 @@ public:
     void SetScene(CScene* scene){scene_=scene;}
     void SetStaticWorldMaterials(std::shared_ptr<const SourcePort::StaticWorldMaterials> materials);
     void EnableStaticWorldPartition();
+    std::size_t PrepareCityGeometry(std::size_t& bytes);
     bool InStaticWorldPartition()const{return partitioned_;}
     bool CanLimitWorldRange() const;
     void MarkPartitionVisible(uint64 stamp,unsigned planes,unsigned occluders){partition_stamp_=stamp;partition_planes_=planes;partition_occluders_=occluders;}
@@ -263,6 +318,22 @@ private:
     // Original VC lighting edits only the diffuse stream, not positions,
     // normals, weights or UVs. Keep those immutable source streams shared.
     std::map<std::size_t,std::vector<uint32>> render_colors_;
+    struct PreparedDraw {
+        std::shared_ptr<const SourcePort::StaticWorldMesh> mesh;
+        SourcePort::StaticFacingBounds facing;
+        unsigned triangles=0,material=0;
+        uint8 flags=0;
+        CNativeTexture* sampler=nullptr;
+    };
+    friend struct SourcePort::CityBake;
+    struct CityPlan {
+        const SourcePort::CitySpan* packed=nullptr;
+        std::vector<PreparedDraw> draws;
+        uint64 generation=0,revision=0;
+    };
+    std::unique_ptr<CityPlan> city_plan_;
+    void GatherLive(const SourcePort::WorldView&,uint32,std::vector<SourcePort::WorldBatch>&,bool,bool,bool,unsigned)const;
+    void GatherPreparedCity(const SourcePort::WorldView&,unsigned,std::vector<SourcePort::WorldBatch>&)const;
     struct SkinMesh {
         std::vector<uint16> bones;
         SourceGpuMesh* gpu=nullptr;
@@ -272,6 +343,9 @@ private:
         bool UpdatePose(const std::vector<Mth::Matrix>&) const;
     };
     struct RenderMeshCache {SourcePort::RenderTopology topology;uint32 mask=0;unsigned lod=0;std::size_t material=0;unsigned base_pass=0,blend_pass=0;uint8 overlay_passes=0;bool valid=false;
+        // Eligibility and view-independent culling flags for single-LOD scenery.
+        enum : uint8 { Warm=1, CheckRange=2, CheckSize=4, CheckFacing=8 };
+        mutable uint8 static_checks=0;
         mutable std::vector<SourcePort::DrawVertexAttributes> attributes;mutable uint64 attributes_revision=0;
         mutable std::shared_ptr<const std::vector<uint16>> indices;
         mutable Mth::Vector box_center,box_half_size;
@@ -284,14 +358,17 @@ private:
         mutable std::unique_ptr<SkinMesh> skin;
         std::unique_ptr<SourcePort::SharedSkinPositions> shared_positions; // first mesh owns its sector's table
         mutable std::unique_ptr<SourcePort::DistantPedPose> ped_pose;
+        mutable std::unique_ptr<SourcePort::BillboardQuad> quad;
     };
     // Indexed by the geom's own sector slot, not the shared asset's global index.
     mutable std::vector<std::vector<RenderMeshCache>> render_meshes_;
     mutable uint32 last_world_gather_=0;
-    std::vector<RenderMeshCache>& render_sector(std::size_t slot)const;
+    std::vector<RenderMeshCache>& render_sector(std::size_t slot,std::size_t* native_budget)const;
     const RenderMeshCache& render_mesh(RenderMeshCache&,std::size_t sector,std::size_t mesh,unsigned lod,bool generated=false,bool gameplay_skin=false)const;
+    bool transformed_since_load_=false;
+    uint32 transform_stamp_=0;
     uint64 render_revision_=1,attributes_revision_=1;mutable std::shared_ptr<const uint8> render_owner_;
-    void invalidate_render_cache(bool attributes=true){++render_revision_;if(attributes)++attributes_revision_;render_owner_.reset();}
+    void invalidate_render_cache(bool attributes=true,const char* caller=__builtin_FUNCTION());
     Image::RGBA color_;bool color_set_=false,active_=true,sky_=false,dictionary_only_=false,explicit_uv_=false,shadow_enabled_=false;
     uint32 visibility_=0xffffffff,hide_mask_=0;
     std::array<float,8> wibble_{};bool custom_wibble_=false;std::array<float,2> uv_offset_{};
@@ -338,7 +415,7 @@ private:bool shatter_=false;
 class CNativeScene final:public CScene {
 public:
     explicit CNativeScene(int bits=10);~CNativeScene()override;
-    bool Assign(std::shared_ptr<SourcePort::SceneAsset>,CTexDict*,bool sky,bool dictionary,const char* scene_name = nullptr);
+    bool Assign(std::shared_ptr<SourcePort::SceneAsset>,CTexDict*,bool sky,bool dictionary,const char* scene_name = nullptr,SourcePort::SceneSignature signature={});
     bool Add(std::shared_ptr<SourcePort::SceneAsset>);
 private:
     std::shared_ptr<SourcePort::SceneAsset> asset_;std::vector<std::shared_ptr<SourcePort::SceneAsset>> additions_;
